@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake ninja-build clang clangd gdb \
     libboost-all-dev libeigen3-dev libgtest-dev libfmt-dev \
     # Scientific / imaging
-    libhdf5-dev libfftw3-dev libnifti-dev libopencv-dev dcm2niix \
+    libhdf5-dev libfftw3-dev libnifti-dev libopencv-dev dcm2niix trash-cli \
     # Python
     python3 python3-pip python3-venv \
     # CLI tools

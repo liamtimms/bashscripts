@@ -170,9 +170,21 @@ TRASH_VOLUMES=<rw-mount1>:<rw-mount2> trash-list                    # list cage 
 claude-cage --shell -w <wd> -d <rw2> -- trash-restore <wd>/<subdir>  # restore; never overwrites
 ```
 
+**BIDS projects with protected source data.** Everything the agent reads goes to the model API, so the mount set is the privacy control. List what the agent may see (`-r` takes several dirs or files, so an unquoted glob works) and add `--forbid` for the identifiable paths as a second, independent layer:
+
+```
+# from code/<repo>
+claude-cage -w . \
+  -r ../../sub-* ../../dataset_description.json ../../participants.json ../../README ../../derivatives \
+  -d ../../derivatives/manual_work \
+  --forbid ../../sourcedata ../../tmp_dcm2bids
+```
+
+`--forbid` refuses a launch where any mount — yours or the script's own (home store, scratch, conda, FSL, config, claude install) — is, lies inside, or holds a forbidden path. A slip like `-r ../..` therefore stops the launch and prints the `-r` list of that directory's other entries to use instead (leaving out `.Trash-*`, which may hold trashed copies). The forbidden path need not exist yet, so converter temp dirs like `tmp_dcm2bids/` can be forbidden permanently. Containment is checked by path and by device:inode (catching another spelling of the same directory, e.g. a host bind mount); not detected: a second NFS mount of the same storage, and hardlinks to forbidden files from mounted dirs. The forbidden paths are not named to the agent. Mounts that are or hold `$HOME` (`-r /`, `-r /home`) are refused regardless. Keep the subject-identity key outside the BIDS root or inside `sourcedata/`, not in `code/` or `derivatives/`.
+
 The companion `claude-cage.Dockerfile` provides the base image definition.
 
-- **usage:** `claude-cage [-w DIR] [-d DIR] [-r DIR] [-e CONDA_ENV] [--conda-base DIR] [--project NAME] [--shell] [--manifest full | --no-manifest] [--allow-missing-config] [--no-gpu] [--dry-run] [-- CLAUDE_ARGS...]`
+- **usage:** `claude-cage [-w DIR] [-d DIR] [-r PATH...] [--forbid PATH...] [-e CONDA_ENV] [--conda-base DIR] [--project NAME] [--shell] [--manifest full | --no-manifest] [--allow-missing-config] [--no-gpu] [--dry-run] [-- CLAUDE_ARGS...]`
 - **dependencies:** `docker`; on the host `jq` (config preflight, `--settings` merging) and `trash-cli` (report trash cross-check, pruning old session dirs)
 
 # Tiny Scripts

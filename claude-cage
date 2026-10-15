@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+HOME="$(realpath -sm "$HOME")"   # compared as a string below; no trailing slash
+
 # --- Constants ---
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_DOCKERFILE="${SCRIPT_DIR}/claude-cage.Dockerfile"
@@ -34,6 +36,9 @@ CAGE_SETTINGS='{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"
 # --- State ---
 declare -a RW_DIRS=()
 declare -a RO_DIRS=()
+declare -a FORBID=()      # --forbid paths: no bind may be, lie in, or cover one
+declare -A PATH_ID=()     # host path -> device:inode ("" = missing), see cache_ids
+declare -a LINEAGE=()     # set by lineage()
 declare -a CLAUDE_ARGS=()
 declare -a GPU_ARGS=()
 declare -a TTY_ARGS=()
@@ -84,9 +89,20 @@ Usage: claude-cage [OPTIONS] [--] [CLAUDE_ARGS...]
 
   -w, --workdir DIR      Project directory: mounted read-write and used as working
                          directory inside the container (default: first -d dir)
-  -d, --dir DIR          Mount DIR read-write into the container (repeatable)
-  -r, --ro-dir DIR       Mount DIR read-only into the container (repeatable).
-                         Host PATH entries inside -r dirs stay on PATH in the cage
+  -d, --dir DIR          Mount DIR read-write into the container. One DIR per -d
+                         (repeat the flag), so a stray word never becomes writable
+  -r, --ro-dir PATH...   Mount one or more dirs or files read-only (takes every word
+                         up to the next option, so -r ../sub-* works; repeatable).
+                         Host PATH entries inside -r dirs stay on PATH in the cage.
+                         Restart the cage after replacing an -r file on the host
+                         (an editor's save-by-rename detaches the bind)
+  --forbid PATH...       Paths that must never be visible (e.g. sourcedata): a
+                         backstop for your -r/-d list. Launch refuses when any
+                         mount (yours or the script's own) is, lies inside, or
+                         holds one, and prints the -r list to use instead. PATH
+                         need not exist yet. Checked by path and by device:inode;
+                         not detected: a second NFS mount of the same storage,
+                         and hardlinks to forbidden files from mounted dirs
   -f, --dockerfile FILE  Use a project-specific Dockerfile instead of the default
   -i, --image IMAGE      Use a pre-built image name instead of the default
   -c, --continue         Resume the most recent conversation (passes --continue to claude)
@@ -143,6 +159,7 @@ Examples:
   claude-cage -w /path/to/proj1 -d /path/to/proj2 -- --model opus
   claude-cage -d . -- -p "explain this codebase"
   claude-cage -w . -r /data/shared/datasets
+  claude-cage -w code -r sub-* dataset_description.json derivatives --forbid sourcedata
   claude-cage -e analysis_13 -w .
   claude-cage -c -w .
   claude-cage -R abc123 -w .
@@ -156,21 +173,110 @@ function die() { echo "error: $*" >&2; exit 1; }
 function warn() { echo "warning: $*" >&2; }
 function note() { echo "claude-cage: $*" >&2; }
 
-# True when $1 is $2 or lies below it.
-function path_within() { [[ "$1" == "$2" || "$1" == "$2"/* ]]; }
+# True when $1 is $2 or lies below it. Both must be absolute; one trailing
+# slash is tolerated, and "/" holds everything.
+function path_within() {
+    [[ "$1" == /* && "$2" == /* ]] || return 1
+    local p="${1%/}/" root="${2%/}/"
+    [[ "$p" == "$root"* ]]
+}
+
+# Set variable $1 to the absolute, symlink-free form of path $2 (its last
+# component may be missing). No subshell, so a bad path dies here, once.
+function resolve_into() {
+    local r
+    r="$(readlink -f -- "$2")" || die "no such path: $2"
+    printf -v "$1" '%s' "$r"
+}
+
+# Resolve every path in the array named $1 in place, with one readlink for the
+# lot; if any fails, redo them one by one so the bad one is named.
+function resolve_all() {
+    local -n paths="$1"
+    local -a out=()
+    local i
+    (( ${#paths[@]} )) || return 0
+    mapfile -d '' -t out < <(readlink -fz -- "${paths[@]}" 2>/dev/null)
+    if (( ${#out[@]} == ${#paths[@]} )); then
+        paths=("${out[@]}")
+    else
+        for i in "${!paths[@]}"; do resolve_into "$1[$i]" "${paths[$i]}"; done
+    fi
+}
+
+# Set LINEAGE to absolute path $1 and each of its ancestors up to /.
+function lineage() {
+    local p="$1"
+    LINEAGE=()
+    while :; do
+        LINEAGE+=("$p")
+        [[ "$p" == / || "$p" != /* ]] && break
+        p="${p%/*}"; p="${p:-/}"
+    done
+}
+
+# Record in PATH_ID the device:inode of each path not seen yet ("" when it
+# does not exist), with one stat for the lot.
+function cache_ids() {
+    local p id
+    local -a todo=()
+    for p in "$@"; do
+        [[ -n "${PATH_ID[$p]+set}" ]] || { todo+=("$p"); PATH_ID[$p]=""; }
+    done
+    (( ${#todo[@]} )) || return 0
+    while IFS=$'\t' read -r -d '' id p; do PATH_ID[$p]="$id"; done \
+        < <(stat -L --printf '%d:%i\t%n\0' -- "${todo[@]}" 2>/dev/null || true)
+}
+
+# cache_ids for the given paths and all their ancestors.
+function prime_ids() {
+    local p
+    local -a all=()
+    for p in "$@"; do lineage "$p"; all+=("${LINEAGE[@]}"); done
+    cache_ids "${all[@]}"
+}
+
+# True when $2 is $1 or lies inside it: by path, or by device:inode, so another
+# spelling of the same host directory (e.g. a host bind mount) is caught too.
+# A second NFS mount of the same export has its own device number: not caught.
+function holds() {
+    path_within "$2" "$1" && return 0
+    [[ "$2" == /* ]] || return 1
+    local p
+    lineage "$2"
+    cache_ids "$1" "${LINEAGE[@]}"
+    [[ -n "${PATH_ID[$1]}" ]] || return 1
+    for p in "${LINEAGE[@]}"; do [[ "${PATH_ID[$p]}" == "${PATH_ID[$1]}" ]] && return 0; done
+    return 1
+}
+
+# True when $1 is, lies in, or holds a forbidden path.
+function touches_forbidden() {
+    local f
+    for f in "${FORBID[@]}"; do holds "$1" "$f" || holds "$f" "$1" && return 0; done
+    return 1
+}
+
+# True when $1 is a non-empty word that is not an option.
+function is_word() { [[ -n "${1:-}" && "${1:0:1}" != - ]]; }
 
 function parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -w|--workdir)
-                [[ -n "${2:-}" ]] || die "-w requires a directory argument"
+                is_word "${2:-}" || die "-w requires a directory argument"
                 WORKDIR="$2"; shift 2 ;;
+            # -d takes exactly one path: a stray word after it must not
+            # silently become read-write.
             -d|--dir)
-                [[ -n "${2:-}" ]] || die "-d requires a directory argument"
+                is_word "${2:-}" || die "-d requires a directory argument"
                 RW_DIRS+=("$2"); shift 2 ;;
-            -r|--ro-dir)
-                [[ -n "${2:-}" ]] || die "-r requires a directory argument"
-                RO_DIRS+=("$2"); shift 2 ;;
+            # -r and --forbid take every following non-option word, so an
+            # unquoted glob (-r ../sub-*) works.
+            -r|--ro-dir|--forbid)
+                is_word "${2:-}" || die "$1 requires a path argument"
+                if [[ "$1" == --forbid ]]; then shift; while is_word "${1:-}"; do FORBID+=("$1"); shift; done
+                else shift; while is_word "${1:-}"; do RO_DIRS+=("$1"); shift; done; fi ;;
             -f|--dockerfile)
                 [[ -n "${2:-}" ]] || die "-f requires a file argument"
                 CUSTOM_DOCKERFILE="$2"; shift 2 ;;
@@ -232,28 +338,23 @@ function parse_args() {
         fi
     fi
 
+    # Resolve all paths to absolute
+    resolve_all RW_DIRS
+    resolve_all RO_DIRS
+    resolve_all FORBID
+    [[ -z "$CUSTOM_DOCKERFILE" ]] || resolve_into CUSTOM_DOCKERFILE "$CUSTOM_DOCKERFILE"
+
     # Ensure workdir is also mounted read-write
-    WORKDIR="$(readlink -f "$WORKDIR")"
+    resolve_into WORKDIR "$WORKDIR"
     WORKDIR_ALREADY_MOUNTED=false
     for d in "${RW_DIRS[@]}"; do
-        if [[ "$(readlink -f "$d")" == "$WORKDIR" ]]; then
+        if [[ "$d" == "$WORKDIR" ]]; then
             WORKDIR_ALREADY_MOUNTED=true
             break
         fi
     done
     if ! $WORKDIR_ALREADY_MOUNTED; then
         RW_DIRS+=("$WORKDIR")
-    fi
-
-    # Resolve all paths to absolute
-    for i in "${!RW_DIRS[@]}"; do
-        RW_DIRS[$i]="$(readlink -f "${RW_DIRS[$i]}")"
-    done
-    for i in "${!RO_DIRS[@]}"; do
-        RO_DIRS[$i]="$(readlink -f "${RO_DIRS[$i]}")"
-    done
-    if [[ -n "$CUSTOM_DOCKERFILE" ]]; then
-        CUSTOM_DOCKERFILE="$(readlink -f "$CUSTOM_DOCKERFILE")"
     fi
 
     if [[ -z "$PROJECT" ]]; then
@@ -276,7 +377,7 @@ function is_conda_install() {
 function detect_conda() {
     if [[ -n "$CONDA_BASE_OVERRIDE" ]]; then
         local override
-        override="$(readlink -f "$CONDA_BASE_OVERRIDE")"
+        resolve_into override "$CONDA_BASE_OVERRIDE"
         is_conda_install "$override" \
             || die "--conda-base ${CONDA_BASE_OVERRIDE}: no conda executable at bin/conda or condabin/conda"
         CONDA_BASE="$override"
@@ -285,7 +386,7 @@ function detect_conda() {
 
     if [[ -n "${CONDA_EXE:-}" && -x "${CONDA_EXE}" ]]; then
         local from_exe
-        from_exe="$(readlink -f "$(dirname "$(dirname "$CONDA_EXE")")")"
+        from_exe="$(readlink -f -- "$(dirname "$(dirname "$CONDA_EXE")")")"
         if is_conda_install "$from_exe"; then
             CONDA_BASE="$from_exe"
             return
@@ -293,14 +394,14 @@ function detect_conda() {
     fi
 
     if [[ -n "${MAMBA_ROOT_PREFIX:-}" ]] && is_conda_install "$MAMBA_ROOT_PREFIX"; then
-        CONDA_BASE="$(readlink -f "$MAMBA_ROOT_PREFIX")"
+        CONDA_BASE="$(readlink -f -- "$MAMBA_ROOT_PREFIX")"
         return
     fi
 
     local d
     for d in "${CONDA_BASE_CANDIDATES[@]}"; do
         if is_conda_install "$d"; then
-            CONDA_BASE="$(readlink -f "$d")"
+            CONDA_BASE="$(readlink -f -- "$d")"
             return
         fi
     done
@@ -314,7 +415,7 @@ function detect_claude() {
     [[ -n "$CLAUDE_LAUNCHER" ]] || CLAUDE_LAUNCHER="${HOME}/.local/bin/claude"
     [[ -e "$CLAUDE_LAUNCHER" ]] || die "claude binary not found on PATH or at ${HOME}/.local/bin/claude"
     CLAUDE_LAUNCHER="$(realpath -sm "$CLAUDE_LAUNCHER")"   # normalized, symlink kept
-    CLAUDE_REAL="$(readlink -f "$CLAUDE_LAUNCHER")"
+    CLAUDE_REAL="$(readlink -f -- "$CLAUDE_LAUNCHER")"
     # Native installs keep versions under <install>/versions/<v>; mount that
     # tree so Claude manages its own state. Only when it lies in $HOME: an
     # install under /usr would otherwise shadow the image's /usr.
@@ -358,14 +459,71 @@ function detect_fsl() {
     return 0
 }
 
+# Print, for a mount $1 that holds forbidden paths, the -r list to use instead:
+# its entries minus the forbidden ones, those holding one, and .Trash-* dirs
+# (which may hold trashed copies of forbidden data).
+function forbid_hint() {
+    local name p
+    local -a entries=() keep=()
+    while IFS= read -r -d '' name; do
+        [[ "$name" == .Trash-* ]] || entries+=("${1%/}/$name")
+    done < <(find "$1" -mindepth 1 -maxdepth 1 -printf '%f\0' | LC_ALL=C sort -z)
+    cache_ids "${entries[@]}"
+    for p in "${entries[@]}"; do touches_forbidden "$p" || keep+=("$p"); done
+    if (( ${#keep[@]} == 0 )); then
+        echo "  (nothing else in $1 to mount)" >&2
+    elif (( ${#keep[@]} > 40 )); then
+        echo "  mount the ${#keep[@]} other entries of $1 explicitly (globs work: -r $1/sub-*)" >&2
+    else
+        echo "  instead of $1, mount:  -r$(printf ' %q' "${keep[@]}")" >&2
+    fi
+}
+
+# --forbid is a backstop for an explicit mount list: launch is refused when a
+# user mount is (or lies in) a forbidden path, or holds one. The mount is not
+# reshaped around it: a slip should stop the launch, not half-work. (Nor is a
+# bind put over the forbidden path: when the host renames or removes and
+# recreates it, the kernel detaches that bind in every namespace.) The
+# forbidden path need not exist yet (converter temp dirs come and go).
+function apply_forbids() {
+    local f d
+    (( ${#FORBID[@]} )) || return 0
+    prime_ids "${FORBID[@]}" "${RW_DIRS[@]}" "${RO_DIRS[@]}"
+    for f in "${FORBID[@]}"; do
+        [[ -e "$f" ]] || note "forbid: $f does not exist now; a mount holding it is still refused"
+        for d in "${RW_DIRS[@]}" "${RO_DIRS[@]}"; do
+            holds "$f" "$d" && die "mount $d is the forbidden path $f or lies inside it"
+            if holds "$d" "$f"; then
+                echo "error: mount $d holds the forbidden path $f" >&2
+                [[ -d "$d" ]] && forbid_hint "$d"
+                exit 1
+            fi
+        done
+    done
+}
+
+# The same backstop over the script's own binds (scratch, home store, conda,
+# FSL, config, install), by resolved host source; user mounts were checked by
+# apply_forbids. Runs before setup_trash_volumes, the first host write.
+function check_forbidden_sources() {
+    (( ${#FORBID[@]} )) || return 0
+    local i src
+    for i in "${!M_SRC[@]}"; do
+        [[ "${M_KIND[$i]}" == user ]] && continue
+        src="$(readlink -f -- "${M_SRC[$i]}")" || src="${M_SRC[$i]}"
+        touches_forbidden "$src" && die "mount ${M_DST[$i]} (host ${src}) overlaps a forbidden path"
+    done
+    return 0
+}
+
 function validate() {
     command -v docker >/dev/null 2>&1 || die "docker is not installed or not in PATH"
 
     for d in "${RW_DIRS[@]}"; do
-        [[ -d "$d" ]] || die "directory does not exist: $d"
+        [[ -d "$d" ]] || die "-d/-w must be an existing directory: $d"
     done
     for d in "${RO_DIRS[@]}"; do
-        [[ -d "$d" ]] || die "read-only directory does not exist: $d"
+        [[ -e "$d" ]] || die "read-only path does not exist: $d"
     done
 
     [[ -d "$WORKDIR" ]] || die "working directory does not exist: $WORKDIR"
@@ -381,14 +539,17 @@ function validate() {
         [[ -d "${CONDA_BASE}/envs/${CONDA_ENV}" ]] || die "conda env not found: ${CONDA_BASE}/envs/${CONDA_ENV}"
     fi
 
-    # A user mount of $HOME or of anything holding the home store would expose
-    # other projects' stores and the session manifests to the agent.
+    # A user mount of $HOME, of anything holding it (/, /home), or of anything
+    # holding the home store would expose the real home, other projects' stores
+    # and the session manifests to the agent.
     for d in "${RW_DIRS[@]}" "${RO_DIRS[@]}"; do
-        [[ "$d" != "$HOME" ]] || die "mounting \$HOME itself is not supported: $d"
+        path_within "$HOME" "$d" && die "mount $d is or holds \$HOME (${HOME}): the cage replaces \$HOME with a per-project store; mount the subdirectories you need"
         if path_within "$STORE" "$d" || path_within "$d" "$STORE"; then
             die "mount $d overlaps the cage's home store ${STORE}"
         fi
     done
+
+    apply_forbids
 
     # Nested rw/ro mounts are the intended way to protect data inside a project
     for ro in "${RO_DIRS[@]}"; do
@@ -513,9 +674,10 @@ function build_volumes() {
         [[ -d "$d" ]] && add_mount "$d" "$d" ro other
     done
     if [[ -n "${FSLDIR:-}" && -d "$FSLDIR" ]]; then
-        add_mount "$(readlink -f "$FSLDIR")" "$(realpath -sm "$FSLDIR")" ro other
+        add_mount "$(readlink -f -- "$FSLDIR")" "$(realpath -sm "$FSLDIR")" ro other
     fi
 
+    check_forbidden_sources
     setup_trash_volumes
 
     local i opt
@@ -763,6 +925,9 @@ function cage_context() {
         echo "Other names under \$CLAUDE_SCRATCH and /tmp are lost when the container exits."
     fi
     echo "Paths that the user's CLAUDE.md or memory mention but that are not listed above are not available: ask the user to mount them instead of searching."
+    if [[ ${#FORBID[@]} -gt 0 ]]; then
+        echo "Some host paths are deliberately excluded by the user as protected data and are not named here. Do not look for copies of them or other routes to them; if something you expect is missing, ask the user."
+    fi
     echo "Deleting: trash-put works. Trashed files go to <mount>/.Trash-${uid}/ of the mount they live in (for a read-write dir nested in a read-only mount: of that read-only mount, as a copy); trash-list and trash-restore in this cage see them."
     echo "Never create, edit or move anything into .Trash-* dirs yourself. Never rm. Prefer writing outputs under new names over overwriting data files in place. If trash-put fails, stop and ask the user."
     if [[ "$MANIFEST_MODE" != off ]]; then
@@ -1070,6 +1235,9 @@ function run() {
     "${CMD[@]}" || rc=$?
     exit "$rc"
 }
+
+# Sourced (tests/claude-cage-paths.sh): define the functions, launch nothing.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
 # --- Main ---
 parse_args "$@"
