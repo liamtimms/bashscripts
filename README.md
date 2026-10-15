@@ -151,6 +151,30 @@ If no filename is specified, the script will present a list of existing markdown
 - **configuration**: you'll want to edit the boiler it puts in new notes since that has my name in it, and you may also wish to change the default location of the `notes` directory.
 - **dependencies:** `fzf`,
 
+# claude-cage
+
+Docker wrapper for running Claude Code in isolated containers. Supports GPU passthrough (NVIDIA runtime), configurable read-write and read-only directory mounts, session resume (`--continue` / `--resume`), custom Dockerfiles, and dry-run mode. This is the most robust script in the repo — it uses `set -euo pipefail`, has full argument validation, and includes detailed help text.
+
+The conda install is located automatically — `--conda-base DIR`, then `$CONDA_EXE`, then `$MAMBA_ROOT_PREFIX`, then a candidate list that prefers forge builds (`~/.local/opt/miniforge3`, `~/miniforge3`, `~/mambaforge`) over `miniconda3`/`anaconda3` and finally `/opt`. A candidate only counts if it holds `bin/conda` or `condabin/conda`; with no conda anywhere the conda mount and PATH entries are skipped. The host's conda base and FSL installs are mounted read-only at their host paths, so the cage uses the host install (there is no conda in the image) and agents can use the existing environments but cannot modify them. Use `-e NAME` to put a specific conda env's `bin` first on `PATH` (effectively activating it). New envs and the package cache go to `$HOME/.conda/` in the per-project home store; envs an older version created in `$WORKDIR/.conda/envs` stay visible. `FSLDIR` is inherited from the host environment when set and mounted read-only.
+
+**Inside the cage `$HOME` is not your home directory.** It has the same path, but it is a per-project store on the host (`${XDG_STATE_HOME:-~/.local/state}/claude-cage/<project>/home`) with a few host paths mounted on top: `~/.claude` and `~/.claude.json` (read-write), the claude install (read-only), the conda install and `~/.condarc` (read-only), and the project's scratch dir. Everything else from the real `~` is absent, and what the agent writes to `~` (caches, shell history, Claude's bash-history log, conda envs) persists in the store between sessions of that project. `<project>` defaults to the workdir's basename plus a short hash of its path (`--project NAME` overrides). Scratch is `$CLAUDE_SCRATCH/<project>`, shared with the host. Host `PATH` entries inside `-r` mounts are kept, after the system dirs. Free a store's space by `trash-put`ting it.
+
+Launch refuses (unless `--allow-missing-config`) when a hook or `CLAUDE.md` import path from `~/.claude` is not mounted, since a fail-closed hook would block every tool call; it prints the `-r` to add, e.g. `-r /fileserver/external/body/liam/configs/claude`. A SessionStart hook passed via `--settings` tells the agent what is mounted, where scratch is, and how trash works, on startup and on resume; a user `-- --settings` is merged with it.
+
+**Session report and recovery.** Each read-write mount is listed at launch and exit (`--no-manifest` to skip; `--manifest full` also catches in-place edits, at one stat per file). The exit report prints counts and writes full lists to `<store>/sessions/<timestamp>-<pid>/report.txt`: ADDED, MOVED, REPLACED, REPLACED_OLD_IN_TRASH, MODIFIED, TRASHED, and — loudly — DELETED_OUTSIDE_TRASH. It covers everything that changed those mounts during the session, including concurrent host or cage sessions. Closing the terminal or `docker kill` still stops the container and writes the report.
+
+Trash from inside the cage lives in `<mount>/.Trash-<uid>/` of each read-write mount (for a read-write dir nested in a read-only mount, in `<ro-mount>/.Trash-<uid>/`, which is created on the host for this). Plain host `trash-list` does not scan those, so:
+
+```
+TRASH_VOLUMES=<rw-mount1>:<rw-mount2> trash-list                    # list cage trash from the host
+claude-cage --shell -w <wd> -d <rw2> -- trash-restore <wd>/<subdir>  # restore; never overwrites
+```
+
+The companion `claude-cage.Dockerfile` provides the base image definition.
+
+- **usage:** `claude-cage [-w DIR] [-d DIR] [-r DIR] [-e CONDA_ENV] [--conda-base DIR] [--project NAME] [--shell] [--manifest full | --no-manifest] [--allow-missing-config] [--no-gpu] [--dry-run] [-- CLAUDE_ARGS...]`
+- **dependencies:** `docker`; on the host `jq` (config preflight, `--settings` merging) and `trash-cli` (report trash cross-check, pruning old session dirs)
+
 # Tiny Scripts
 
 These are little scripts that need minimal documentation and are just barely above the complexity of a bash alias. (less than 35 lines)
