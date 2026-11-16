@@ -8,6 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_DOCKERFILE="${SCRIPT_DIR}/claude-cage.Dockerfile"
 DEFAULT_IMAGE="claude-code-dev:latest"
 CUSTOM_IMAGE="claude-code-custom:latest"
+IMAGE_LABEL="claude-cage.dockerfile-sha256"
 # Conda install locations, tried in order when neither --conda-base nor the
 # CONDA_EXE/MAMBA_ROOT_PREFIX environment gives one away. Forge builds first:
 # miniconda/anaconda carry Anaconda's commercial licence terms.
@@ -31,6 +32,7 @@ TMPFS_SIZE=1g             # cap for the throwaway tmpfs dirs the cage adds under
 # SessionStart hook that injects the cage description into Claude's context.
 # Delivered through --settings so it fires on startup AND resume (an
 # --append-system-prompt is snapshotted with the conversation and replayed).
+# shellcheck disable=SC2016  # $CLAUDE_CAGE_CONTEXT is expanded by the hook's shell, not here
 CAGE_SETTINGS='{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"printf '"'"'%s\\n'"'"' \"$CLAUDE_CAGE_CONTEXT\""}]}]}}'
 
 # --- State ---
@@ -78,6 +80,7 @@ SESSION_DIR=""
 SESSION_START_EPOCH=0
 ALLOW_MISSING_CONFIG=false
 FSL_DIR=""
+ANTS_DIR=""
 declare -a TRASH_VOLS=()  # trash volumes inside the cage that are not rw mounts themselves
 declare -a TRASH_PIDS=()  # background trash-list jobs feeding the exit report
 
@@ -122,8 +125,11 @@ Usage: claude-cage [OPTIONS] [--] [CLAUDE_ARGS...]
                          (otherwise claude-cage refuses: a missing fail-closed hook
                          blocks every tool call)
   --no-gpu               Skip NVIDIA runtime
-  --build                Force rebuild the base image
-  --dry-run              Print the docker command without executing
+  --build                Rebuild the default image from scratch (fresh base image
+                         and packages; slow). Launch warns when the image was
+                         built from a different claude-cage.Dockerfile
+  --dry-run              Print the docker command without executing (and the
+                         build command instead of building)
   --name NAME            Custom container name
   -h, --help             Show usage
 
@@ -131,6 +137,19 @@ If no -w given, the first -d directory is used as the working directory.
 If no -d given either, the current directory is used.
 Use -- to pass additional arguments to the claude binary.
 Nesting is intended: -w proj -r proj/data keeps data read-only (the deeper mount wins).
+The same path given both read-write and read-only is refused.
+
+Tools:
+  The default image (claude-cage.Dockerfile, Ubuntu 26.04 like the host) has
+  MRtrix3, pandoc with TeX for PDF, the CUDA 12.4 toolkit, C++/Python build
+  and lint tools, C++ dev libraries (ITK 5.4 with VTK/GDCM/DCMTK, NLopt,
+  TCLAP, GSL, Armadillo, Ceres), DICOM tools (dcmtk, gdcm, vtk-dicom), and an
+  imaging stack in the system Python (numpy, scipy, nibabel, pydicom, dipy,
+  ...); the GPU driver comes from the host. FSL ($FSLDIR) and ANTs
+  ($ANTSPATH, else the dir of antsRegistration on PATH) are mounted read-only
+  from the host. --build leaves the previous image untagged: docker tag it
+  first to keep it (serenity keeps claude-code-dev:pre-itk-20261116 and
+  claude-code-dev:jammy-20260903; run either with -i).
 
 Home and scratch:
   $HOME inside the cage is a per-project store on the host, persisted between
@@ -459,6 +478,25 @@ function detect_fsl() {
     return 0
 }
 
+# ANTs bin dir to mount: the host's ANTSPATH, else the dir of antsRegistration
+# on PATH. Only the bin dir itself, and never a system dir or one holding
+# $HOME (ANTSPATH=~/bin/ would otherwise mount the real home).
+function detect_ants() {
+    local c d
+    local -a sys
+    IFS=: read -r -a sys <<<"$SYSTEM_PATH"
+    for c in "${ANTSPATH:-}" "$(dirname -- "$(command -v antsRegistration 2>/dev/null || echo /)")"; do
+        [[ -n "$c" ]] && d="$(readlink -f -- "$c" 2>/dev/null)" && [[ -x "${d}/antsRegistration" ]] || continue
+        if [[ " ${sys[*]} " == *" ${d} "* ]] || path_within "$HOME" "$d"; then
+            note "not mounting ANTs from ${d} (a system dir or one holding \$HOME)"
+            continue
+        fi
+        ANTS_DIR="$d"
+        return 0
+    done
+    return 0
+}
+
 # Print, for a mount $1 that holds forbidden paths, the -r list to use instead:
 # its entries minus the forbidden ones, those holding one, and .Trash-* dirs
 # (which may hold trashed copies of forbidden data).
@@ -469,7 +507,13 @@ function forbid_hint() {
         [[ "$name" == .Trash-* ]] || entries+=("${1%/}/$name")
     done < <(find "$1" -mindepth 1 -maxdepth 1 -printf '%f\0' | LC_ALL=C sort -z)
     cache_ids "${entries[@]}"
-    for p in "${entries[@]}"; do touches_forbidden "$p" || keep+=("$p"); done
+    local rw
+    for p in "${entries[@]}"; do
+        touches_forbidden "$p" && continue
+        # already read-write (-w/-d): an -r of it would be refused
+        for rw in "${RW_DIRS[@]}"; do [[ "$p" == "$rw" ]] && continue 2; done
+        keep+=("$p")
+    done
     if (( ${#keep[@]} == 0 )); then
         echo "  (nothing else in $1 to mount)" >&2
     elif (( ${#keep[@]} > 40 )); then
@@ -503,7 +547,7 @@ function apply_forbids() {
 }
 
 # The same backstop over the script's own binds (scratch, home store, conda,
-# FSL, config, install), by resolved host source; user mounts were checked by
+# FSL, ANTs, config, install), by resolved host source; user mounts were checked by
 # apply_forbids. Runs before setup_trash_volumes, the first host write.
 function check_forbidden_sources() {
     (( ${#FORBID[@]} )) || return 0
@@ -551,9 +595,13 @@ function validate() {
 
     apply_forbids
 
-    # Nested rw/ro mounts are the intended way to protect data inside a project
+    # Nested rw/ro mounts are the intended way to protect data inside a project.
+    # The same path both ways is not: add_mount keeps the first registration
+    # (rw), so the -r would be dropped and the dir left writable.
     for ro in "${RO_DIRS[@]}"; do
         for rw in "${RW_DIRS[@]}"; do
+            [[ "$ro" == "$rw" ]] \
+                && die "$ro is requested both read-write (-w/-d, or the default workdir) and read-only (-r); to protect data inside a project, -r a subdirectory of -w"
             if [[ "$ro" == "$rw"/* || "$rw" == "$ro"/* ]]; then
                 note "nested mounts rw=$rw ro=$ro — the deeper mount wins"
             fi
@@ -576,17 +624,34 @@ function determine_image() {
         IMAGE="$CUSTOM_IMAGE"
     else
         IMAGE="$DEFAULT_IMAGE"
+        [[ -f "$DEFAULT_DOCKERFILE" ]] || die "default Dockerfile not found: $DEFAULT_DOCKERFILE"
+        # The image is labelled with the hash of the Dockerfile it was built
+        # from; a mismatch means the Dockerfile changed since the last build.
+        local want have
+        want="$(sha256sum < "$DEFAULT_DOCKERFILE")"; want="${want%% *}"
         if $FORCE_BUILD || ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-            [[ -f "$DEFAULT_DOCKERFILE" ]] || die "default Dockerfile not found: $DEFAULT_DOCKERFILE"
+            # --pull --no-cache: a rebuild also refreshes the base and packages
+            local -a build=(docker build --pull --no-cache --label "${IMAGE_LABEL}=${want}"
+                            -t "$IMAGE" -f "$DEFAULT_DOCKERFILE" "$SCRIPT_DIR")
+            if $DRY_RUN; then
+                note "would build: $(printf '%q ' "${build[@]}")"
+                return
+            fi
             echo "Building ${IMAGE} from ${DEFAULT_DOCKERFILE}..."
-            docker build -t "$IMAGE" -f "$DEFAULT_DOCKERFILE" "$SCRIPT_DIR"
+            "${build[@]}"
         fi
+        have="$(docker image inspect -f "{{with .Config.Labels}}{{index . \"${IMAGE_LABEL}\"}}{{end}}" "$IMAGE" 2>/dev/null)" || true
+        [[ "$have" == "$want" ]] \
+            || warn "${IMAGE} was not built from the current ${DEFAULT_DOCKERFILE}; rerun with --build to rebuild it"
     fi
 }
 
 function detect_gpu() {
     if ! $NO_GPU; then
-        if docker info 2>/dev/null | grep -qi nvidia; then
+        # Herestring, not a pipe: `grep -q` closes the pipe on its first match,
+        # which can SIGPIPE a still-writing `docker info` and (under pipefail)
+        # make the pipeline report "no nvidia" even when it is present.
+        if grep -qi nvidia <<<"$(docker info 2>/dev/null)"; then
             GPU_ARGS+=(--runtime=nvidia --gpus all)
         else
             warn "NVIDIA runtime not detected; launching without GPU support"
@@ -676,6 +741,7 @@ function build_volumes() {
     if [[ -n "${FSLDIR:-}" && -d "$FSLDIR" ]]; then
         add_mount "$(readlink -f -- "$FSLDIR")" "$(realpath -sm "$FSLDIR")" ro other
     fi
+    [[ -n "$ANTS_DIR" ]] && add_mount "$ANTS_DIR" "$ANTS_DIR" ro other
 
     check_forbidden_sources
     setup_trash_volumes
@@ -720,6 +786,7 @@ function same_dev_parent() {
 #    trash-list finds it (TRASH_VOLUMES=<ro-mount>).
 function setup_trash_volumes() {
     local i j k v dst uid
+    local -A ro_noted=()
     uid="$(id -u)"
     for i in "${!M_DST[@]}"; do
         is_rw_data "$i" || continue
@@ -741,6 +808,14 @@ function setup_trash_volumes() {
             *:rw)
                 TRASH_VOLS+=("${M_DST[$v]}") ;;   # writable volume: trash works (a copy)
             *:ro)
+                # A nested rw dir needs somewhere recoverable to trash to, so a
+                # trash dir is created on the host *inside the read-only mount's
+                # source*. Surface that once per ro mount: -r is not left wholly
+                # untouched on the host in this case.
+                if [[ -z "${ro_noted[${M_SRC[$v]}]+set}" ]]; then
+                    note "recoverable deletes in $dst need a trash dir in the read-only mount ${M_DST[$v]}; claude-cage creates it on the host: ${M_SRC[$v]}/.Trash-${uid}"
+                    ro_noted[${M_SRC[$v]}]=1
+                fi
                 if ! $DRY_RUN && ! { mkdir -p "${M_SRC[$v]}/.Trash-${uid}" && chmod 700 "${M_SRC[$v]}/.Trash-${uid}"; } 2>/dev/null; then
                     warn "trash-put will fail in $dst: cannot create ${M_SRC[$v]}/.Trash-${uid} on the host"
                     continue
@@ -812,12 +887,14 @@ function preflight_config_paths() {
     local f p i
     for f in "${CONFIG_DIR}/settings.json" "${CONFIG_DIR}/settings.local.json"; do
         [[ -f "$f" ]] || continue
+        # shellcheck disable=SC2016  # $HOME in the grep regex is a literal alternative, matched not expanded
         while IFS= read -r p; do
             paths+=("$p")
         done < <(jq -r '[(.hooks // {})[][]?.hooks[]?.command?, .statusLine.command?] | .[] | select(. != null)' "$f" 2>/dev/null \
                  | grep -oE '(~|\$HOME|\$\{HOME\})?/[^[:space:]"'"'"';|&<>()]+' || true)
     done
     if [[ -f "${CONFIG_DIR}/CLAUDE.md" ]]; then
+        # shellcheck disable=SC2016  # $HOME in the sed regex is a literal alternative, matched not expanded
         while IFS= read -r p; do
             paths+=("$p")
         done < <(sed -nE 's/^@((~|\$HOME)?\/[^[:space:]]+).*/\1/p' "${CONFIG_DIR}/CLAUDE.md")
@@ -858,6 +935,21 @@ function build_env() {
         ENV_ARGS+=(-e "FSLOUTPUTTYPE=${FSLOUTPUTTYPE:-NIFTI_GZ}")
         ENV_ARGS+=(-e "FSLMULTIFILEQUIT=TRUE")
     fi
+    if [[ -n "$ANTS_DIR" ]]; then
+        local i
+        i="$(mount_for "$ANTS_DIR")"
+        if [[ -n "$i" && "${M_MODE[$i]}" == ro ]]; then
+            # After the system dirs, so a bin dir that also holds python3, pip,
+            # cmake (a conda env's, say) cannot shadow the image's tools
+            container_path+=":${ANTS_DIR}"
+            ENV_ARGS+=(-e "ANTSPATH=${ANTS_DIR}/")
+        else
+            # e.g. the same dir given as -d: a writable PATH entry could plant
+            # tools that the agent and hooks would then run
+            warn "ANTs dir ${ANTS_DIR} is writable in the cage; not putting it on PATH"
+            ANTS_DIR=""
+        fi
+    fi
 
     if [[ -n "$CONDA_BASE" ]]; then
         container_path="${CONDA_BASE}/condabin:${container_path}"
@@ -891,9 +983,6 @@ function build_env() {
         in_user_ro "$p" || continue
         container_path+=":${p}"; seen+="${p}:"
     done
-    if [[ -n "${ANTSPATH:-}" ]] && in_user_ro "$(readlink -m "$ANTSPATH")"; then
-        ENV_ARGS+=(-e "ANTSPATH=${ANTSPATH}")
-    fi
 
     ENV_ARGS+=(-e "PATH=${container_path}")
     ENV_ARGS+=(-e "CLAUDE_SCRATCH=${SCRATCH_ROOT}")
@@ -925,6 +1014,20 @@ function cage_context() {
         echo "Other names under \$CLAUDE_SCRATCH and /tmp are lost when the container exits."
     fi
     echo "Paths that the user's CLAUDE.md or memory mention but that are not listed above are not available: ask the user to mount them instead of searching."
+    local -a tools=()
+    [[ -n "$FSL_DIR" ]] && tools+=("FSL (\$FSLDIR)")
+    [[ -n "$ANTS_DIR" ]] && tools+=("ANTs (\$ANTSPATH)")
+    [[ "$IMAGE" == "$DEFAULT_IMAGE" ]] && tools+=("MRtrix3" "pandoc (PDF via pdflatex or lualatex)" "nvcc (CUDA toolkit)" "clang-format" "clang-tidy" "cppcheck" "valgrind" "ccache")
+    if [[ ${#tools[@]} -gt 0 ]]; then
+        local list
+        printf -v list '%s, ' "${tools[@]}"
+        echo "Tools on PATH: ${list%, }; GPU $([[ ${#GPU_ARGS[@]} -gt 0 ]] && echo available || echo not available)."
+    fi
+    if [[ "$IMAGE" == "$DEFAULT_IMAGE" ]]; then
+        echo "C++ dev libraries (CMake/pkg-config find them): ITK 5.4 (with VTK 9.5, GDCM, DCMTK), NLopt, TCLAP, GSL, Armadillo, Ceres, Eigen, Boost, gtest/gmock. find_package(ITK) needs the C language enabled (a plain project(name) has it); link NLopt with \${NLOPT_LIBRARIES}; use ccache via -DCMAKE_CXX_COMPILER_LAUNCHER=ccache."
+        echo "System python3 has numpy, scipy, nibabel, pydicom, h5py, pandas, matplotlib, seaborn, scikit-image, scikit-learn and dipy (a venv sees them only if made with --system-site-packages)."
+    fi
+    echo "pip install --user is blocked (externally managed system Python): use a venv or a conda env. If a tool you need is missing, ask the user."
     if [[ ${#FORBID[@]} -gt 0 ]]; then
         echo "Some host paths are deliberately excluded by the user as protected data and are not named here. Do not look for copies of them or other routes to them; if something you expect is missing, ask the user."
     fi
@@ -996,6 +1099,7 @@ function manifest_binds() {
     return 0
 }
 
+# shellcheck disable=SC2001  # replacement back-references the match (\&); ${//} can't do that
 function glob_escape() { sed 's/[][*?\\]/\\&/g' <<<"$1"; }
 
 # One pass: path<TAB>type<TAB>inode[<TAB>size<TAB>mtime], sorted by path.
@@ -1183,10 +1287,11 @@ function run() {
     printf -v ts '%(%Y%m%dT%H%M%S)T' -1
     SESSION_DIR="${STORE}/sessions/${ts}-$$"
 
-    # The NVIDIA base image's entrypoint prints a banner to stdout; custom
-    # images (-f/-i) keep their own entrypoint
+    # Images built from claude-cage.Dockerfile (the current one and earlier
+    # tags, whose NVIDIA base prints a banner to stdout) run with no
+    # entrypoint; custom images (-f/other -i) keep their own
     local -a entry_args=()
-    [[ "$IMAGE" == "$DEFAULT_IMAGE" ]] && entry_args=(--entrypoint "")
+    [[ "$IMAGE" == "${DEFAULT_IMAGE%:*}":* ]] && entry_args=(--entrypoint "")
 
     local -a cmd_args
     if $SHELL_MODE; then
@@ -1243,6 +1348,7 @@ function run() {
 parse_args "$@"
 detect_conda
 detect_fsl
+detect_ants
 detect_claude
 detect_scratch
 validate

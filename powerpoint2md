@@ -14,4 +14,3 @@ outputmedia=${inputfile/.pptx/_media}
 echo "working..."
 pptx2md "$inputfile" -o "$outputfile" -i "$outputmedia"
 echo "done"
-#!/bin/bash

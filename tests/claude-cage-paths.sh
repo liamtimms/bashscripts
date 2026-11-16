@@ -82,6 +82,73 @@ t 1 cs "$D/link" "other" "$R/sourcedata"          # symlinked source
 t 0 cs "$R" "user" "$R/sourcedata"                # user mounts: apply_forbids' job
 t 0 cs "$R/sub-01 $D/other" "home other" "$R/sourcedata"
 
+# --- forbid_hint: the -r list suggested in place of a mount holding F ---
+# It must not name a dir that is already read-write (the workdir, say): an -r
+# of that is refused, so the suggestion could not be followed as printed.
+# shellcheck disable=SC2034  # read by forbid_hint
+function fh() {   # fh WANT_LINE "RW..." "FORBID..." MOUNT
+    read -ra RW_DIRS <<<"$2"; read -ra FORBID <<<"$3"
+    [[ "$(forbid_hint "$4" 2>&1)" == "$1" ]]
+}
+t 0 fh "  instead of $R, mount:  -r $R/derivatives" "$R/sub-01" "$R/sourcedata" "$R"
+t 0 fh "  instead of $R, mount:  -r $R/derivatives $R/sub-01" "" "$R/sourcedata" "$R"
+
+# --- detect_ants: the ANTs bin dir to mount ("" = none) ---
+mkdir -p "$D/ants/bin" "$D/noants"
+printf '#!/bin/sh\n' > "$D/ants/bin/antsRegistration"
+chmod +x "$D/ants/bin/antsRegistration"
+ln -s "$D/ants/bin" "$D/antslink"
+function da() {   # da WANT ANTSPATH [PATH [SYSTEM_PATH [HOME]]]
+    local want="$1"
+    ANTS_DIR=""
+    ANTSPATH="$2" PATH="${3:-$PATH}" SYSTEM_PATH="${4:-$SYSTEM_PATH}" HOME="${5:-$HOME}" detect_ants
+    [[ "$ANTS_DIR" == "$want" ]]
+}
+t 0 da "$D/ants/bin" "$D/ants/bin/"
+t 0 da "$D/ants/bin" "$D/antslink"                                  # resolved
+t 0 da "$D/ants/bin" "" "$D/ants/bin:/usr/bin:/bin"                 # from PATH
+t 0 da "$D/ants/bin" "$D/missing/bin" "$D/ants/bin:/usr/bin:/bin"   # stale ANTSPATH
+t 0 da "" "" "/usr/bin:/bin"                                        # not found
+B="/usr/bin:/bin"   # a PATH without antsRegistration, so rejections stay empty
+t 0 da "" "$D/noants" "$B"                                          # no antsRegistration
+t 0 da "" "$D/ants/bin" "$B" "/usr/bin:$D/ants/bin"                 # a system dir
+t 0 da "" "$D/ants/bin" "$B" "" "$D/ants/bin/home"                  # holds $HOME
+t 0 da "" "$D/ants/bin" "$B" "" "$D/ants/bin"                       # is $HOME
+t 0 da "" "" "$D/ants/bin:$B" "" "$D/ants/bin/home"                 # PATH fallback guarded too
+t 0 da "$D/ants/bin" "$D/ants/bin" "$B" "" "$D/ants"                # inside $HOME is fine (~/bin/ants-*)
+
+# --- validate: one path asked for read-write (-w/-d) and read-only (-r) ---
+# add_mount keeps the first registration (rw), so such a launch would silently
+# leave the "protected" dir writable. Paths arrive resolved (parse_args).
+: > "$D/global.json"
+# shellcheck disable=SC2034  # read by validate
+function vm() {   # vm "RW..." "RO..."
+    read -ra RW_DIRS <<<"$1"; read -ra RO_DIRS <<<"$2"
+    FORBID=(); CONDA_ENV=""; WORKDIR="${RW_DIRS[0]}"
+    CONFIG_DIR="$D"; GLOBAL_JSON="$D/global.json"; STORE="$D/store"
+    validate
+}
+t 1 vm "$R" "$R"                                  # same dir both ways: refused
+t 1 vm "$R/sub-01 $R/derivatives" "$R/derivatives" # one overlap among several
+t 0 vm "$R" "$R/sub-01"                           # ro nested in rw: the intended pattern
+t 0 vm "$R/sub-01" "$R"                           # rw nested in ro: deeper wins
+t 0 vm "$R/sub-01" "$R/derivatives"               # disjoint
+
+# --- build_env: where the ANTs dir lands on the cage PATH ---
+# shellcheck disable=SC2034  # read by build_env
+function be() {   # be WANT_PATH ANTS_DIR MOUNT_MODE("" = not mounted)
+    local want="$1" e got=""
+    ANTS_DIR="$2"; FSL_DIR=""; CONDA_BASE=""; SCRATCH_ROOT=""; SYSTEM_PATH="/usr/bin:/bin"
+    ENV_ARGS=(); M_SRC=(); M_DST=(); M_MODE=(); M_KIND=()
+    [[ -n "$3" ]] && { M_SRC=("$2"); M_DST=("$2"); M_MODE=("$3"); M_KIND=(other); }
+    PATH="/usr/bin:/bin" build_env
+    for e in "${ENV_ARGS[@]}"; do [[ "$e" == PATH=* ]] && got="${e#PATH=}"; done
+    [[ "$got" == "$want" ]]
+}
+t 0 be "/usr/bin:/bin:$D/ants/bin" "$D/ants/bin" ro  # after the system dirs: cannot shadow python3, cmake, ...
+t 0 be "/usr/bin:/bin" "$D/ants/bin" rw              # writable (e.g. also -d): kept off PATH
+t 0 be "/usr/bin:/bin" "" ""                         # no ANTs
+
 command -v trash-put >/dev/null && trash-put -- "$D"
 
 if (( fails )); then
