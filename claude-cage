@@ -81,6 +81,7 @@ SESSION_START_EPOCH=0
 ALLOW_MISSING_CONFIG=false
 FSL_DIR=""
 ANTS_DIR=""
+IMAGE_CURRENT=false      # image built from the current claude-cage.Dockerfile (label matches)
 declare -a TRASH_VOLS=()  # trash volumes inside the cage that are not rw mounts themselves
 declare -a TRASH_PIDS=()  # background trash-list jobs feeding the exit report
 
@@ -635,14 +636,18 @@ function determine_image() {
                             -t "$IMAGE" -f "$DEFAULT_DOCKERFILE" "$SCRIPT_DIR")
             if $DRY_RUN; then
                 note "would build: $(printf '%q ' "${build[@]}")"
+                IMAGE_CURRENT=true   # what the real run would launch
                 return
             fi
             echo "Building ${IMAGE} from ${DEFAULT_DOCKERFILE}..."
             "${build[@]}"
         fi
         have="$(docker image inspect -f "{{with .Config.Labels}}{{index . \"${IMAGE_LABEL}\"}}{{end}}" "$IMAGE" 2>/dev/null)" || true
-        [[ "$have" == "$want" ]] \
-            || warn "${IMAGE} was not built from the current ${DEFAULT_DOCKERFILE}; rerun with --build to rebuild it"
+        if [[ "$have" == "$want" ]]; then
+            IMAGE_CURRENT=true
+        else
+            warn "${IMAGE} was not built from the current ${DEFAULT_DOCKERFILE}; rerun with --build to rebuild it"
+        fi
     fi
 }
 
@@ -1017,17 +1022,25 @@ function cage_context() {
     local -a tools=()
     [[ -n "$FSL_DIR" ]] && tools+=("FSL (\$FSLDIR)")
     [[ -n "$ANTS_DIR" ]] && tools+=("ANTs (\$ANTSPATH)")
-    [[ "$IMAGE" == "$DEFAULT_IMAGE" ]] && tools+=("MRtrix3" "pandoc (PDF via pdflatex or lualatex)" "nvcc (CUDA toolkit)" "clang-format" "clang-tidy" "cppcheck" "valgrind" "ccache")
+    $IMAGE_CURRENT && tools+=("MRtrix3" "pandoc (PDF via pdflatex or lualatex)" "nvcc (CUDA toolkit)" "clang-format" "clang-tidy" "cppcheck" "valgrind" "ccache")
     if [[ ${#tools[@]} -gt 0 ]]; then
         local list
         printf -v list '%s, ' "${tools[@]}"
         echo "Tools on PATH: ${list%, }; GPU $([[ ${#GPU_ARGS[@]} -gt 0 ]] && echo available || echo not available)."
     fi
-    if [[ "$IMAGE" == "$DEFAULT_IMAGE" ]]; then
+    # The image lines describe claude-cage.Dockerfile: true only for an image
+    # built from it, not for any :latest (another machine may have an old one)
+    if $IMAGE_CURRENT; then
         echo "C++ dev libraries (CMake/pkg-config find them): ITK 5.4 (with VTK 9.5, GDCM, DCMTK), NLopt, TCLAP, GSL, Armadillo, Ceres, Eigen, Boost, gtest/gmock. find_package(ITK) needs the C language enabled (a plain project(name) has it); link NLopt with \${NLOPT_LIBRARIES}; use ccache via -DCMAKE_CXX_COMPILER_LAUNCHER=ccache."
         echo "System python3 has numpy, scipy, nibabel, pydicom, h5py, pandas, matplotlib, seaborn, scikit-image, scikit-learn and dipy (a venv sees them only if made with --system-site-packages)."
+        echo "pip install --user is blocked (externally managed system Python): use a venv or a conda env."
+    elif [[ "$IMAGE" == "$DEFAULT_IMAGE" ]]; then
+        echo "This image was built from an older claude-cage.Dockerfile: tools and libraries may be missing or older; check with command -v (or find_package) before relying on one."
     fi
-    echo "pip install --user is blocked (externally managed system Python): use a venv or a conda env. If a tool you need is missing, ask the user."
+    if [[ -n "$CONDA_ENV" ]]; then
+        echo "The conda env ${CONDA_ENV} is first on PATH, so CMake's find_package searches \$CONDA_PREFIX before /usr and can mix the env's libraries into a build against the system ones (broken links): configure C++ builds with -DCMAKE_IGNORE_PREFIX_PATH=\"\$CONDA_PREFIX\"."
+    fi
+    echo "If a tool you need is missing, ask the user."
     if [[ ${#FORBID[@]} -gt 0 ]]; then
         echo "Some host paths are deliberately excluded by the user as protected data and are not named here. Do not look for copies of them or other routes to them; if something you expect is missing, ask the user."
     fi

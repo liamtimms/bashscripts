@@ -149,6 +149,28 @@ t 0 be "/usr/bin:/bin:$D/ants/bin" "$D/ants/bin" ro  # after the system dirs: ca
 t 0 be "/usr/bin:/bin" "$D/ants/bin" rw              # writable (e.g. also -d): kept off PATH
 t 0 be "/usr/bin:/bin" "" ""                         # no ANTs
 
+# --- cage_context: what the agent is told about the image ---
+# The library/Python lines describe claude-cage.Dockerfile, so they hold only
+# for an image built from it (label matches), not for any :latest.
+# shellcheck disable=SC2034  # read by cage_context
+function cc() {   # cc 0=has|1=lacks TEXT IMAGE IMAGE_CURRENT [CONDA_ENV]
+    M_SRC=(); M_DST=(); M_MODE=(); M_KIND=(); GPU_ARGS=(); FORBID=()
+    FSL_DIR=""; ANTS_DIR=""; MANIFEST_MODE=off; WORKDIR="$R"
+    CONFIG_DIR="$D"; HOME_STORE="$D/store"; SCRATCH_ROOT="$D/scratch"
+    IMAGE="$3"; IMAGE_CURRENT="$4"; CONDA_ENV="${5:-}"
+    local out
+    out="$(cage_context)"
+    if [[ "$1" == 0 ]]; then grep -qF -- "$2" <<<"$out"; else ! grep -qF -- "$2" <<<"$out"; fi
+}
+L="claude-code-dev:latest"
+t 0 cc 0 "ITK 5.4" "$L" true                                 # built from this Dockerfile
+t 0 cc 1 "ITK 5.4" "$L" false                                # stale :latest: not claimed
+t 0 cc 0 "older claude-cage.Dockerfile" "$L" false           # ...and told to check
+t 0 cc 1 "ITK 5.4" "claude-code-dev:pre-itk-20261116" false  # other tags: not claimed
+t 0 cc 1 "pip install --user is blocked" "$L" false          # verified on the current image only
+t 0 cc 0 "CMAKE_IGNORE_PREFIX_PATH" "$L" true analysis_14    # -e: CMake searches the env too
+t 0 cc 1 "CMAKE_IGNORE_PREFIX_PATH" "$L" true                # no -e: no hint
+
 command -v trash-put >/dev/null && trash-put -- "$D"
 
 if (( fails )); then
