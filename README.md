@@ -4,6 +4,23 @@ These are basic quality-of-life bash scripts for things I do regularly.
 
 This README contains top-level header sections for a few longer and more complex scripts, then a top-level heading collecting information on the smaller scripts, a heading for a few scripts which worked in concert for producing my PhD thesis and presentation, and finally on the scripts that remain WIPs for now. You can easily navigate the sections online using github's default table of contents accessed by hitting the hamburger menu in the upper left of this README display.
 
+# Notes on Quality and Status
+
+**Strengths:**
+- `claude-cage` is the most robust script — uses `set -euo pipefail`, has proper error handling, argument validation, and help text
+- `pac` and `archupdate` are well-structured with proper option parsing
+- The thesis toolchain (`thesis_make` → `thesis_combine` + `gitpaper` + `pdfpreview`) is a coherent workflow
+- `idk` is a clever progressive-disclosure help lookup
+
+**Known weaknesses:**
+- Most scripts lack `set -e` or `set -euo pipefail` — errors silently continue
+- Variable quoting inconsistent: many unquoted `$variable` instead of `"$variable"` (will break on paths with spaces)
+- Several scripts define `Usage()` or `MINPARAMS` but never use them (`picinpic`, `word2md`, `md2word`, `imageextract`)
+- The `entr` invocations in `thesis_combine`, `gitpaper`, and `pdfpreview` share a problematic quoting pattern with `date "+%T"` inside double-quoted strings
+- Hardcoded paths throughout (`backup`, `mounts`, `remotes`, `vnc_start`, `pdfpreview` line 23)
+
+---
+
 Each script includes information about its usage and dependencies. But to install most dependencies from official repositories on Arch Linux, run:
 
 ```bash
@@ -151,9 +168,59 @@ If no filename is specified, the script will present a list of existing markdown
 - **configuration**: you'll want to edit the boiler it puts in new notes since that has my name in it, and you may also wish to change the default location of the `notes` directory.
 - **dependencies:** `fzf`,
 
+# claude-cage
+
+Docker wrapper for running Claude Code in isolated containers. Supports GPU passthrough (NVIDIA runtime), configurable read-write and read-only directory mounts, session resume (`--continue` / `--resume`), custom Dockerfiles, and dry-run mode. This is the most robust script in the repo — it uses `set -euo pipefail`, has full argument validation, and includes detailed help text.
+
+The conda install is located automatically — `--conda-base DIR`, then `$CONDA_EXE`, then `$MAMBA_ROOT_PREFIX`, then a candidate list that prefers forge builds (`~/.local/opt/miniforge3`, `~/miniforge3`, `~/mambaforge`) over `miniconda3`/`anaconda3` and finally `/opt`. A candidate only counts if it holds `bin/conda` or `condabin/conda`; with no conda anywhere the conda mount and PATH entries are skipped. The host's conda base and FSL installs are mounted read-only at their host paths, so the cage uses the host install (there is no conda in the image) and agents can use the existing environments but cannot modify them. Use `-e NAME` to put a specific conda env's `bin` first on `PATH` (effectively activating it). New envs and the package cache go to `$HOME/.conda/` in the per-project home store; envs an older version created in `$WORKDIR/.conda/envs` stay visible. `FSLDIR` is inherited from the host environment when set and mounted read-only. ANTs is mounted the same way: the bin dir named by the host's `ANTSPATH` (else the dir of `antsRegistration` on `PATH`) is mounted read-only, put on `PATH` after the system dirs (so a conda env's `bin/` picked up this way cannot shadow the image's `python3` or `cmake`), and exported as `ANTSPATH`; a system dir or one holding `$HOME` is never mounted for it.
+
+**Inside the cage `$HOME` is not your home directory.** It has the same path, but it is a per-project store on the host (`${XDG_STATE_HOME:-~/.local/state}/claude-cage/<project>/home`) with a few host paths mounted on top: `~/.claude` and `~/.claude.json` (read-write), the claude install (read-only), the conda install and `~/.condarc` (read-only), and the project's scratch dir. Everything else from the real `~` is absent, and what the agent writes to `~` (caches, shell history, Claude's bash-history log, conda envs) persists in the store between sessions of that project. `<project>` defaults to the workdir's basename plus a short hash of its path (`--project NAME` overrides). Scratch is `$CLAUDE_SCRATCH/<project>`, shared with the host. Host `PATH` entries inside `-r` mounts are kept, after the system dirs. Free a store's space by `trash-put`ting it.
+
+Launch refuses (unless `--allow-missing-config`) when a hook or `CLAUDE.md` import path from `~/.claude` is not mounted, since a fail-closed hook would block every tool call; it prints the `-r` to add, e.g. `-r /fileserver/external/body/liam/configs/claude`. A SessionStart hook passed via `--settings` tells the agent what is mounted, where scratch is, and how trash works, on startup and on resume; a user `-- --settings` is merged with it.
+
+**Session report and recovery.** Each read-write mount is listed at launch and exit (`--no-manifest` to skip; `--manifest full` also catches in-place edits, at one stat per file). The exit report prints counts and writes full lists to `<store>/sessions/<timestamp>-<pid>/report.txt`: ADDED, MOVED, REPLACED, REPLACED_OLD_IN_TRASH, MODIFIED, TRASHED, and — loudly — DELETED_OUTSIDE_TRASH. It covers everything that changed those mounts during the session, including concurrent host or cage sessions. Closing the terminal or `docker kill` still stops the container and writes the report.
+
+Trash from inside the cage lives in `<mount>/.Trash-<uid>/` of each read-write mount (for a read-write dir nested in a read-only mount, in `<ro-mount>/.Trash-<uid>/`, which is created on the host for this). Plain host `trash-list` does not scan those, so:
+
+```
+TRASH_VOLUMES=<rw-mount1>:<rw-mount2> trash-list                    # list cage trash from the host
+claude-cage --shell -w <wd> -d <rw2> -- trash-restore <wd>/<subdir>  # restore; never overwrites
+```
+
+**BIDS projects with protected source data.** Everything the agent reads goes to the model API, so the mount set is the privacy control. List what the agent may see (`-r` takes several dirs or files, so an unquoted glob works) and add `--forbid` for the identifiable paths as a second, independent layer:
+
+```
+# from code/<repo>
+claude-cage -w . \
+  -r ../../sub-* ../../dataset_description.json ../../participants.json ../../README ../../derivatives \
+  -d ../../derivatives/manual_work \
+  --forbid ../../sourcedata ../../tmp_dcm2bids
+```
+
+`--forbid` refuses a launch where any mount — yours or the script's own (home store, scratch, conda, FSL, ANTs, config, claude install) — is, lies inside, or holds a forbidden path. A slip like `-r ../..` therefore stops the launch and prints the `-r` list of that directory's other entries to use instead (leaving out `.Trash-*`, which may hold trashed copies). The forbidden path need not exist yet, so converter temp dirs like `tmp_dcm2bids/` can be forbidden permanently. Containment is checked by path and by device:inode (catching another spelling of the same directory, e.g. a host bind mount); not detected: a second NFS mount of the same storage, and hardlinks to forbidden files from mounted dirs. The forbidden paths are not named to the agent. Mounts that are or hold `$HOME` (`-r /`, `-r /home`) are refused regardless. Keep the subject-identity key outside the BIDS root or inside `sourcedata/`, not in `code/` or `derivatives/`.
+
+**The image.** The companion `claude-cage.Dockerfile` builds `claude-code-dev:latest` on Ubuntu 26.04, the host's release, so apt tools match the host's versions: MRtrix3, pandoc with the host's TeX set (markdown → PDF via `pdflatex` or `lualatex`), the CUDA 12.4 toolkit (`nvcc`, the same as the host's), and the C++/Python build tools. For C++ development it adds lint and debug tools (`clang-format`, `clang-tidy`, `cppcheck`, `valgrind`, `ccache`, `lld`, `libomp-dev` for clang's OpenMP) and dev libraries: ITK 5.4 (with VTK 9.5, GDCM, DCMTK and MINC), NLopt, TCLAP, GSL, Armadillo/LAPACKE/OpenBLAS, Ceres, spdlog, nlohmann-json, and gtest/gmock/benchmark on top of Boost, Eigen and fmt. Two CMake details: `find_package(ITK)` needs the C language enabled (VTK's config looks for MPI in C), so `project(foo CXX)` fails where a plain `project(foo)` works; and with the C++ NLopt package installed, `find_package(NLopt)` exports `NLopt::nlopt_cxx`, so link `${NLOPT_LIBRARIES}`. The DICOM tools `dcmtk`, `gdcmdump` and `vtk-dicom-tools` print full headers, identifiers included, so what gets mounted still decides what an agent can see. The system Python carries an imaging stack (numpy, scipy, nibabel, pydicom, python3-gdcm, h5py, pandas, matplotlib, seaborn, scikit-image, scikit-learn, dipy); a venv sees it only when created with `--system-site-packages`, and conda envs never do. `libstdc++-16-dev` is there because clang and clangd use the newest GCC present (16, pulled in by gfortran) and fail on `<iostream>` without its headers. Binaries from the host cannot simply be `-r` mounted into an image of a different release (missing libraries, newer glibc), which is why these live in the image. The GPU driver is injected from the host at launch; a stub package keeps Ubuntu's CUDA packages from installing a second, mismatched driver into the image, and the build fails if one gets in. The image is labelled with the hash of the Dockerfile it was built from, and launch warns when they differ (the agent is then told the image may lack the listed tools, rather than being told it has them). With `-e`, the agent is also told to configure C++ builds with `-DCMAKE_IGNORE_PREFIX_PATH=$CONDA_PREFIX`, since CMake otherwise searches the env before `/usr` and can mix its libraries into the build; `--build` rebuilds from scratch (fresh base and packages, slow). `--build` leaves the previous image untagged, so `docker tag claude-code-dev:latest claude-code-dev:<name>` first to keep a way back; images are per machine. On serenity the Ubuntu 22.04 image is kept as `claude-code-dev:jammy-20260903` and the 26.04 image from before the ITK/NLopt/TCLAP additions as `claude-code-dev:pre-itk-20261116` (`-i` to use either). `pip install --user` is blocked on 26.04 (externally managed Python); use a venv or a conda env.
+
+- **usage:** `claude-cage [-w DIR] [-d DIR] [-r PATH...] [--forbid PATH...] [-e CONDA_ENV] [--conda-base DIR] [--project NAME] [--shell] [--manifest full | --no-manifest] [--allow-missing-config] [--no-gpu] [--build] [--dry-run] [-- CLAUDE_ARGS...]`
+- **dependencies:** `docker`; on the host `jq` (config preflight, `--settings` merging) and `trash-cli` (report trash cross-check, pruning old session dirs)
+
 # Tiny Scripts
 
 These are little scripts that need minimal documentation and are just barely above the complexity of a bash alias. (less than 35 lines)
+
+## aur_test
+
+Checks AUR-installed packages for missing shared library dependencies. Iterates over all foreign packages (`pacman -Qmm`), runs `ldd` on their executable files, and reports any libraries that cannot be found. Useful for catching broken AUR packages after system updates.
+
+- **usage:** `aur_test`
+- **dependencies:** `pacman`, `ldd`
+
+## cocpythonset
+
+Trivial wrapper that forwards all arguments to `python`. Likely used as a CoC/neovim Python provider shim.
+
+- **usage:** `cocpythonset <args>`
+- **dependencies:** `python`
 
 ## gitbot
 
@@ -248,6 +315,20 @@ Just uses `sshfs` to mount some common directories for me. Essentially just an a
 - **usage:** `mounts` on my network
 - **dependencies:** `sshfs`
 
+## nerdfonts
+
+Downloads and installs Nerd Fonts (JetBrainsMono, Ubuntu, UbuntuMono) from GitHub releases into `~/.local/share/fonts`. Removes Windows-compatible variants and refreshes the font cache.
+
+- **usage:** `nerdfonts`
+- **dependencies:** `wget`, `unzip`, `fc-cache`
+
+## remotes
+
+Connects to remote servers via `sshfs` mounts and SSH tunnels for VNC. Similar to `mounts` but more comprehensive — sets up both filesystem mounts and a VNC session through SSH port forwarding.
+
+- **usage:** `remotes` on my network
+- **dependencies:** `sshfs`, `ssh`, `vncviewer`
+
 ## vnc_start
 
 Sets up an `ssh` tunnel and connects it to `vnc` to activate a GUI view on my headless machine.
@@ -261,6 +342,13 @@ This script reads a directory of DICOM files and extracts information from them.
 
 - **usage:** `extract_dcm_info` inside a directory with .ima or .dcm files.
 - **dependencies:** `gdcmdump`, which is included in the `gdcm` DICOM c++ library
+
+## read_twix_identifiers
+
+Extracts patient name, patient ID, and device serial number from Siemens TWIX (.dat) MRI raw data files. Reads the binary header of the file and parses out the XML-like tag values.
+
+- **usage:** `read_twix_identifiers <twixfile.dat>`
+- **dependencies:** `head`, `grep`, `awk`
 
 ## idk
 
@@ -281,6 +369,13 @@ Note: for my current setup, this script has been superseded by Vimwiki and is no
 - **usage:** `journal` from anywhere on your system
 - **configuration:** make sure you are happy with the journal path and change the author name if you use this.
 - **dependencies**: just set the `$EDTIOR` environmental variable.
+
+## ubupdate
+
+Ubuntu equivalent of `archupdate`: updates the system with `apt-get`, refreshes snaps, updates Rust toolchain, checks firmware, updates neovim plugins, tmux plugins, conda environments, and npm global packages. Includes a cleanup phase with `autoremove` and `autoclean`.
+
+- **usage:** `ubupdate`
+- **dependencies:** `apt-get`, `snap`, `rustup`, `fwupdmgr`, `neovim` with vim-plug, `tmux` with tpm, `conda`, `npm`
 
 ## videomaker
 
@@ -332,7 +427,7 @@ Example
 
 To convert a markdown file called paper.md into a PDF for use in a paper, using the live update feature, run the following command:
 
-./pandoc_live.sh -p paper.md
+pdfpreview -p paper.md
 
 Converts Markdown to pdf on each save to preview a document.
 
@@ -384,6 +479,6 @@ Implementing `git` like syntax for interacting with google drive. I am not curre
 - **usage:** implements more straightforward syntax for rclone, including cloning from google drive, pulling updates from google drive, and pushing new files to google drive
 - **dependencies:** `rclone` configured for google drive
 
-## goodnight
+## `_wip/` directory
 
-Place-holder.
+The `_wip/` subdirectory contains incomplete, stub, or broken scripts that have been moved out of the main directory. These are kept for reference but are not intended for use. Currently contains: `archtest`, `goodnight`, `present_combine`.

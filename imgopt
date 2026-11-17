@@ -1,8 +1,10 @@
 #!/bin/bash
 # losslessly optimize images in a directory with 6 parallel threads
 
-echo "=== found $(fd '.jpg$' | wc -l) jpgs ==="
-echo "=== found $(fd '.png$' | wc -l) pngs ==="
+FD=$(command -v fd || command -v fdfind) || { echo "fd not found"; exit 1; }
 
-fd '.jpg$' | parallel -j6 jpegoptim T 5 --preserve
-fd '.png$' | parallel -j6 optipng -o7 -preserve
+echo "=== found $($FD '.jpg$' | wc -l) jpgs ==="
+echo "=== found $($FD '.png$' | wc -l) pngs ==="
+
+$FD -e .jpg | parallel -j6 jpegoptim -T 5 --preserve
+$FD -e .png | parallel -j6 optipng -o7 -preserve

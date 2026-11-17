@@ -3,7 +3,7 @@
 
 MINPARAMS=1
 
-Usage() {
+usage() {
 	echo "$0; This script requires a source file"
 	exit 1
 }
