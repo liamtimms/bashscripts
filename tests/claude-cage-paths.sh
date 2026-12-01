@@ -164,6 +164,13 @@ function cc() {   # cc 0=has|1=lacks TEXT IMAGE IMAGE_CURRENT [CONDA_ENV]
 }
 L="claude-code-dev:latest"
 t 0 cc 0 "ITK 5.4" "$L" true                                 # built from this Dockerfile
+t 0 cc 0 "teem-unu" "$L" true                                # Debian prefixes Teem's tools
+t 0 cc 1 "teem-unu" "$L" false
+t 0 cc 0 "link -lteem" "$L" true                             # Ubuntu's TeemConfig.cmake names a missing .so
+t 0 cc 1 "(find_package(Teem))" "$L" true                    # ...so the agent is not pointed at it
+t 0 cc 0 "pdftotext" "$L" true                               # poppler-utils
+t 0 cc 0 "PDFExporter.latex_command" "$L" true               # no xelatex: nbconvert --to pdf via lualatex
+t 0 cc 1 "PDFExporter.latex_command" "$L" false
 t 0 cc 1 "ITK 5.4" "$L" false                                # stale :latest: not claimed
 t 0 cc 0 "older claude-cage.Dockerfile" "$L" false           # ...and told to check
 t 0 cc 1 "ITK 5.4" "claude-code-dev:pre-itk-20261116" false  # other tags: not claimed

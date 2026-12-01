@@ -34,15 +34,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     # CUDA 12.4, the same toolkit as the host
     nvidia-cuda-toolkit \
     # Scientific / imaging (bc: used by ANTs and FSL scripts). ITK 5.4 depends on
-    # VTK 9.5, GDCM, DCMTK and MINC; they are listed for code that links them directly
+    # VTK 9.5, GDCM, DCMTK and MINC; they are listed for code that links them directly.
+    # Teem: NRRD tools (Debian names them teem-unu, teem-tend, ...) and its C library
     libhdf5-dev libfftw3-dev libnifti-dev libopencv-dev dcm2niix mrtrix3 trash-cli bc \
     libinsighttoolkit5-dev libvtk9-dev libgdcm-dev libdcmtk-dev libminc-dev \
-    dcmtk libgdcm-tools vtk-dicom-tools \
+    dcmtk libgdcm-tools vtk-dicom-tools teem-apps libteem-dev \
     # Documents: pandoc and the host's TeX set, for markdown -> PDF
     pandoc lmodern texlive texlive-latex-extra texlive-luatex texlive-pictures \
     texlive-science texlive-bibtex-extra texlive-plain-generic texlive-extra-utils \
     texlive-font-utils texlive-lang-greek ghostscript tex-gyre fonts-texgyre \
     fonts-texgyre-math tipa biber latexmk ps2eps \
+    # Reading PDFs: Claude Code's Read tool renders PDF pages with pdftoppm;
+    # pdftotext, pdfinfo and pdfimages have no equivalent in ghostscript or texlive
+    poppler-utils \
     # Python, with an imaging stack in the system site-packages (a venv sees
     # these only when made with --system-site-packages; conda envs never do)
     python3 python3-pip python3-venv \

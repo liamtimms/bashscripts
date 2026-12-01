@@ -142,11 +142,11 @@ The same path given both read-write and read-only is refused.
 
 Tools:
   The default image (claude-cage.Dockerfile, Ubuntu 26.04 like the host) has
-  MRtrix3, pandoc with TeX for PDF, the CUDA 12.4 toolkit, C++/Python build
-  and lint tools, C++ dev libraries (ITK 5.4 with VTK/GDCM/DCMTK, NLopt,
-  TCLAP, GSL, Armadillo, Ceres), DICOM tools (dcmtk, gdcm, vtk-dicom), and an
-  imaging stack in the system Python (numpy, scipy, nibabel, pydicom, dipy,
-  ...); the GPU driver comes from the host. FSL ($FSLDIR) and ANTs
+  MRtrix3, pandoc with TeX for PDF, poppler-utils for reading PDFs, the CUDA
+  12.4 toolkit, C++/Python build and lint tools, C++ dev libraries (ITK 5.4
+  with VTK/GDCM/DCMTK, NLopt, TCLAP, GSL, Armadillo, Ceres, Teem), DICOM and
+  NRRD tools (dcmtk, gdcm, vtk-dicom, teem-unu), and an imaging stack in the
+  system Python (numpy, scipy, nibabel, pydicom, dipy, ...); the GPU driver comes from the host. FSL ($FSLDIR) and ANTs
   ($ANTSPATH, else the dir of antsRegistration on PATH) are mounted read-only
   from the host. --build leaves the previous image untagged: docker tag it
   first to keep it (serenity keeps claude-code-dev:pre-itk-20261116 and
@@ -1098,7 +1098,7 @@ function cage_context() {
     local -a tools=()
     [[ -n "$FSL_DIR" ]] && tools+=("FSL (\$FSLDIR)")
     [[ -n "$ANTS_DIR" ]] && tools+=("ANTs (\$ANTSPATH)")
-    $IMAGE_CURRENT && tools+=("MRtrix3" "pandoc (PDF via pdflatex or lualatex)" "nvcc (CUDA toolkit)" "clang-format" "clang-tidy" "cppcheck" "valgrind" "ccache")
+    $IMAGE_CURRENT && tools+=("MRtrix3" "pandoc (PDF via pdflatex or lualatex)" "poppler-utils (pdftotext, pdfinfo, pdftoppm, pdfimages)" "nvcc (CUDA toolkit)" "clang-format" "clang-tidy" "cppcheck" "valgrind" "ccache" "teem-unu and the other teem-* NRRD tools")
     if [[ ${#tools[@]} -gt 0 ]]; then
         local list
         printf -v list '%s, ' "${tools[@]}"
@@ -1107,9 +1107,10 @@ function cage_context() {
     # The image lines describe claude-cage.Dockerfile: true only for an image
     # built from it, not for any :latest (another machine may have an old one)
     if $IMAGE_CURRENT; then
-        echo "C++ dev libraries (CMake/pkg-config find them): ITK 5.4 (with VTK 9.5, GDCM, DCMTK), NLopt, TCLAP, GSL, Armadillo, Ceres, Eigen, Boost, gtest/gmock. find_package(ITK) needs the C language enabled (a plain project(name) has it); link NLopt with \${NLOPT_LIBRARIES}; use ccache via -DCMAKE_CXX_COMPILER_LAUNCHER=ccache."
+        echo "C++ dev libraries (CMake/pkg-config find them): ITK 5.4 (with VTK 9.5, GDCM, DCMTK), NLopt, TCLAP, GSL, Armadillo, Ceres, Teem, Eigen, Boost, gtest/gmock. find_package(ITK) needs the C language enabled (a plain project(name) has it); link NLopt with \${NLOPT_LIBRARIES}; for Teem, #include <teem/nrrd.h> and link -lteem (Ubuntu's TeemConfig.cmake names a library path that does not exist, so find_package(Teem) fails); use ccache via -DCMAKE_CXX_COMPILER_LAUNCHER=ccache."
         echo "System python3 has numpy, scipy, nibabel, pydicom, h5py, pandas, matplotlib, seaborn, scikit-image, scikit-learn and dipy (a venv sees them only if made with --system-site-packages)."
         echo "pip install --user is blocked (externally managed system Python): use a venv or a conda env."
+        echo "There is no xelatex, which jupyter nbconvert --to pdf calls by default; lualatex gives the same PDF: jupyter nbconvert --to pdf --PDFExporter.latex_command='[\"lualatex\", \"-interaction=nonstopmode\", \"{filename}\"]' NB.ipynb. Its default font has no Greek glyphs, so Greek letters in markdown text drop out silently (math is fine)."
     elif [[ "$IMAGE" == "$DEFAULT_IMAGE" ]]; then
         echo "This image was built from an older claude-cage.Dockerfile: tools and libraries may be missing or older; check with command -v (or find_package) before relying on one."
     fi
