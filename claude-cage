@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HOME="$(realpath -sm "$HOME")"   # compared as a string below; no trailing slash
+HOME="$(realpath -sm "$HOME")" # compared as a string below; no trailing slash
 
 # --- Constants ---
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,9 +26,9 @@ CONDA_BASE_CANDIDATES=(
 FSL_DIRS=("${HOME}/bin/fsl" "/fileserver/external/body/liam/bin/fsl")
 SYSTEM_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 STATE_HOME="$(realpath -sm "${XDG_STATE_HOME:-$HOME/.local/state}")"
-SESSIONS_KEPT=20          # session manifest dirs kept per project; older ones are trashed
-MANIFEST_SLOW_SECS=30     # warn when one manifest pass takes longer than this
-TMPFS_SIZE=1g             # cap for the throwaway tmpfs dirs the cage adds under $HOME
+SESSIONS_KEPT=20      # session manifest dirs kept per project; older ones are trashed
+MANIFEST_SLOW_SECS=30 # warn when one manifest pass takes longer than this
+TMPFS_SIZE=1g         # cap for the throwaway tmpfs dirs the cage adds under $HOME
 # SessionStart hook that injects the cage description into Claude's context.
 # Delivered through --settings so it fires on startup AND resume (an
 # --append-system-prompt is snapshotted with the conversation and replayed).
@@ -38,9 +38,9 @@ CAGE_SETTINGS='{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"
 # --- State ---
 declare -a RW_DIRS=()
 declare -a RO_DIRS=()
-declare -a FORBID=()      # --forbid paths: no bind may be, lie in, or cover one
-declare -A PATH_ID=()     # host path -> device:inode ("" = missing), see cache_ids
-declare -a LINEAGE=()     # set by lineage()
+declare -a FORBID=()  # --forbid paths: no bind may be, lie in, or cover one
+declare -A PATH_ID=() # host path -> device:inode ("" = missing), see cache_ids
+declare -a LINEAGE=() # set by lineage()
 declare -a CLAUDE_ARGS=()
 declare -a GPU_ARGS=()
 declare -a TTY_ARGS=()
@@ -66,7 +66,7 @@ RESUME_FLAG=false
 RESUME_ID=""
 PROJECT=""
 SHELL_MODE=false
-MANIFEST_MODE="names"     # names | full | off
+MANIFEST_MODE="names" # names | full | off
 CLAUDE_LAUNCHER=""
 CLAUDE_REAL=""
 CLAUDE_INSTALL=""
@@ -82,8 +82,8 @@ ALLOW_MISSING_CONFIG=false
 FSL_DIR=""
 ANTS_DIR=""
 IMAGE_CURRENT=false      # image built from the current claude-cage.Dockerfile (label matches)
-declare -a TRASH_VOLS=()  # trash volumes inside the cage that are not rw mounts themselves
-declare -a TRASH_PIDS=()  # background trash-list jobs feeding the exit report
+declare -a TRASH_VOLS=() # trash volumes inside the cage that are not rw mounts themselves
+declare -a TRASH_PIDS=() # background trash-list jobs feeding the exit report
 
 # --- Functions ---
 
@@ -189,7 +189,10 @@ EOF
     exit 0
 }
 
-function die() { echo "error: $*" >&2; exit 1; }
+function die() {
+    echo "error: $*" >&2
+    exit 1
+}
 function warn() { echo "warning: $*" >&2; }
 function note() { echo "claude-cage: $*" >&2; }
 
@@ -215,9 +218,9 @@ function resolve_all() {
     local -n paths="$1"
     local -a out=()
     local i
-    (( ${#paths[@]} )) || return 0
+    ((${#paths[@]})) || return 0
     mapfile -d '' -t out < <(readlink -fz -- "${paths[@]}" 2>/dev/null)
-    if (( ${#out[@]} == ${#paths[@]} )); then
+    if ((${#out[@]} == ${#paths[@]})); then
         paths=("${out[@]}")
     else
         for i in "${!paths[@]}"; do resolve_into "$1[$i]" "${paths[$i]}"; done
@@ -231,7 +234,8 @@ function lineage() {
     while :; do
         LINEAGE+=("$p")
         [[ "$p" == / || "$p" != /* ]] && break
-        p="${p%/*}"; p="${p:-/}"
+        p="${p%/*}"
+        p="${p:-/}"
     done
 }
 
@@ -241,9 +245,12 @@ function cache_ids() {
     local p id
     local -a todo=()
     for p in "$@"; do
-        [[ -n "${PATH_ID[$p]+set}" ]] || { todo+=("$p"); PATH_ID[$p]=""; }
+        [[ -n "${PATH_ID[$p]+set}" ]] || {
+            todo+=("$p")
+            PATH_ID[$p]=""
+        }
     done
-    (( ${#todo[@]} )) || return 0
+    ((${#todo[@]})) || return 0
     while IFS=$'\t' read -r -d '' id p; do PATH_ID[$p]="$id"; done \
         < <(stat -L --printf '%d:%i\t%n\0' -- "${todo[@]}" 2>/dev/null || true)
 }
@@ -252,7 +259,10 @@ function cache_ids() {
 function prime_ids() {
     local p
     local -a all=()
-    for p in "$@"; do lineage "$p"; all+=("${LINEAGE[@]}"); done
+    for p in "$@"; do
+        lineage "$p"
+        all+=("${LINEAGE[@]}")
+    done
     cache_ids "${all[@]}"
 }
 
@@ -283,68 +293,120 @@ function is_word() { [[ -n "${1:-}" && "${1:0:1}" != - ]]; }
 function parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -w|--workdir)
-                is_word "${2:-}" || die "-w requires a directory argument"
-                WORKDIR="$2"; shift 2 ;;
-            # -d takes exactly one path: a stray word after it must not
-            # silently become read-write.
-            -d|--dir)
-                is_word "${2:-}" || die "-d requires a directory argument"
-                RW_DIRS+=("$2"); shift 2 ;;
-            # -r and --forbid take every following non-option word, so an
-            # unquoted glob (-r ../sub-*) works.
-            -r|--ro-dir|--forbid)
-                is_word "${2:-}" || die "$1 requires a path argument"
-                if [[ "$1" == --forbid ]]; then shift; while is_word "${1:-}"; do FORBID+=("$1"); shift; done
-                else shift; while is_word "${1:-}"; do RO_DIRS+=("$1"); shift; done; fi ;;
-            -f|--dockerfile)
-                [[ -n "${2:-}" ]] || die "-f requires a file argument"
-                CUSTOM_DOCKERFILE="$2"; shift 2 ;;
-            -i|--image)
-                [[ -n "${2:-}" ]] || die "-i requires an image name"
-                IMAGE_OVERRIDE="$2"; shift 2 ;;
-            -c|--continue)
-                RESUME_CONTINUE=true; shift ;;
-            -e|--conda-env)
-                [[ -n "${2:-}" ]] || die "-e requires a conda env name"
-                CONDA_ENV="$2"; shift 2 ;;
-            --conda-base)
-                [[ -n "${2:-}" ]] || die "--conda-base requires a directory argument"
-                CONDA_BASE_OVERRIDE="$2"; shift 2 ;;
-            -R|--resume)
-                RESUME_FLAG=true
-                if [[ -n "${2:-}" && "${2:0:1}" != "-" ]]; then
-                    RESUME_ID="$2"; shift 2
-                else
-                    RESUME_ID=""; shift
-                fi ;;
-            --project)
-                [[ -n "${2:-}" ]] || die "--project requires a name"
-                PROJECT="$2"; shift 2 ;;
-            --shell)
-                SHELL_MODE=true; shift ;;
-            --manifest)
-                [[ "${2:-}" == "full" ]] || die "--manifest takes one value: full"
-                MANIFEST_MODE="full"; shift 2 ;;
-            --no-manifest)
-                MANIFEST_MODE="off"; shift ;;
-            --allow-missing-config)
-                ALLOW_MISSING_CONFIG=true; shift ;;
-            --no-gpu)
-                NO_GPU=true; shift ;;
-            --build)
-                FORCE_BUILD=true; shift ;;
-            --dry-run)
-                DRY_RUN=true; shift ;;
-            --name)
-                [[ -n "${2:-}" ]] || die "--name requires a name"
-                CONTAINER_NAME="$2"; shift 2 ;;
-            -h|--help)
-                usage ;;
-            --)
-                shift; CLAUDE_ARGS+=("$@"); break ;;
-            *)
-                die "unknown option: $1 (use -- to pass arguments to claude)" ;;
+        -w | --workdir)
+            is_word "${2:-}" || die "-w requires a directory argument"
+            WORKDIR="$2"
+            shift 2
+            ;;
+        # -d takes exactly one path: a stray word after it must not
+        # silently become read-write.
+        -d | --dir)
+            is_word "${2:-}" || die "-d requires a directory argument"
+            RW_DIRS+=("$2")
+            shift 2
+            ;;
+        # -r and --forbid take every following non-option word, so an
+        # unquoted glob (-r ../sub-*) works.
+        -r | --ro-dir | --forbid)
+            is_word "${2:-}" || die "$1 requires a path argument"
+            if [[ "$1" == --forbid ]]; then
+                shift
+                while is_word "${1:-}"; do
+                    FORBID+=("$1")
+                    shift
+                done
+            else
+                shift
+                while is_word "${1:-}"; do
+                    RO_DIRS+=("$1")
+                    shift
+                done
+            fi
+            ;;
+        -f | --dockerfile)
+            [[ -n "${2:-}" ]] || die "-f requires a file argument"
+            CUSTOM_DOCKERFILE="$2"
+            shift 2
+            ;;
+        -i | --image)
+            [[ -n "${2:-}" ]] || die "-i requires an image name"
+            IMAGE_OVERRIDE="$2"
+            shift 2
+            ;;
+        -c | --continue)
+            RESUME_CONTINUE=true
+            shift
+            ;;
+        -e | --conda-env)
+            [[ -n "${2:-}" ]] || die "-e requires a conda env name"
+            CONDA_ENV="$2"
+            shift 2
+            ;;
+        --conda-base)
+            [[ -n "${2:-}" ]] || die "--conda-base requires a directory argument"
+            CONDA_BASE_OVERRIDE="$2"
+            shift 2
+            ;;
+        -R | --resume)
+            RESUME_FLAG=true
+            if [[ -n "${2:-}" && "${2:0:1}" != "-" ]]; then
+                RESUME_ID="$2"
+                shift 2
+            else
+                RESUME_ID=""
+                shift
+            fi
+            ;;
+        --project)
+            [[ -n "${2:-}" ]] || die "--project requires a name"
+            PROJECT="$2"
+            shift 2
+            ;;
+        --shell)
+            SHELL_MODE=true
+            shift
+            ;;
+        --manifest)
+            [[ "${2:-}" == "full" ]] || die "--manifest takes one value: full"
+            MANIFEST_MODE="full"
+            shift 2
+            ;;
+        --no-manifest)
+            MANIFEST_MODE="off"
+            shift
+            ;;
+        --allow-missing-config)
+            ALLOW_MISSING_CONFIG=true
+            shift
+            ;;
+        --no-gpu)
+            NO_GPU=true
+            shift
+            ;;
+        --build)
+            FORCE_BUILD=true
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=true
+            shift
+            ;;
+        --name)
+            [[ -n "${2:-}" ]] || die "--name requires a name"
+            CONTAINER_NAME="$2"
+            shift 2
+            ;;
+        -h | --help)
+            usage
+            ;;
+        --)
+            shift
+            CLAUDE_ARGS+=("$@")
+            break
+            ;;
+        *)
+            die "unknown option: $1 (use -- to pass arguments to claude)"
+            ;;
         esac
     done
 
@@ -380,8 +442,8 @@ function parse_args() {
     if [[ -z "$PROJECT" ]]; then
         PROJECT="$(basename "$WORKDIR")-$(printf '%s' "$WORKDIR" | sha256sum | cut -c1-6)"
     fi
-    [[ "$PROJECT" =~ ^[A-Za-z0-9._-]+$ && "$PROJECT" != "." && "$PROJECT" != ".." ]] \
-        || die "--project name must be [A-Za-z0-9._-]+: $PROJECT"
+    [[ "$PROJECT" =~ ^[A-Za-z0-9._-]+$ && "$PROJECT" != "." && "$PROJECT" != ".." ]] ||
+        die "--project name must be [A-Za-z0-9._-]+: $PROJECT"
 }
 
 function is_conda_install() {
@@ -398,8 +460,8 @@ function detect_conda() {
     if [[ -n "$CONDA_BASE_OVERRIDE" ]]; then
         local override
         resolve_into override "$CONDA_BASE_OVERRIDE"
-        is_conda_install "$override" \
-            || die "--conda-base ${CONDA_BASE_OVERRIDE}: no conda executable at bin/conda or condabin/conda"
+        is_conda_install "$override" ||
+            die "--conda-base ${CONDA_BASE_OVERRIDE}: no conda executable at bin/conda or condabin/conda"
         CONDA_BASE="$override"
         return
     fi
@@ -434,7 +496,7 @@ function detect_claude() {
     CLAUDE_LAUNCHER="$(command -v claude 2>/dev/null || true)"
     [[ -n "$CLAUDE_LAUNCHER" ]] || CLAUDE_LAUNCHER="${HOME}/.local/bin/claude"
     [[ -e "$CLAUDE_LAUNCHER" ]] || die "claude binary not found on PATH or at ${HOME}/.local/bin/claude"
-    CLAUDE_LAUNCHER="$(realpath -sm "$CLAUDE_LAUNCHER")"   # normalized, symlink kept
+    CLAUDE_LAUNCHER="$(realpath -sm "$CLAUDE_LAUNCHER")" # normalized, symlink kept
     CLAUDE_REAL="$(readlink -f -- "$CLAUDE_LAUNCHER")"
     # Native installs keep versions under <install>/versions/<v>; mount that
     # tree so Claude manages its own state. Only when it lies in $HOME: an
@@ -474,7 +536,10 @@ function detect_fsl() {
     fi
     local d
     for d in "${FSL_DIRS[@]}"; do
-        [[ -d "$d" ]] && { FSL_DIR="$d"; return; }
+        [[ -d "$d" ]] && {
+            FSL_DIR="$d"
+            return
+        }
     done
     return 0
 }
@@ -515,9 +580,9 @@ function forbid_hint() {
         for rw in "${RW_DIRS[@]}"; do [[ "$p" == "$rw" ]] && continue 2; done
         keep+=("$p")
     done
-    if (( ${#keep[@]} == 0 )); then
+    if ((${#keep[@]} == 0)); then
         echo "  (nothing else in $1 to mount)" >&2
-    elif (( ${#keep[@]} > 40 )); then
+    elif ((${#keep[@]} > 40)); then
         echo "  mount the ${#keep[@]} other entries of $1 explicitly (globs work: -r $1/sub-*)" >&2
     else
         echo "  instead of $1, mount:  -r$(printf ' %q' "${keep[@]}")" >&2
@@ -532,7 +597,7 @@ function forbid_hint() {
 # forbidden path need not exist yet (converter temp dirs come and go).
 function apply_forbids() {
     local f d
-    (( ${#FORBID[@]} )) || return 0
+    ((${#FORBID[@]})) || return 0
     prime_ids "${FORBID[@]}" "${RW_DIRS[@]}" "${RO_DIRS[@]}"
     for f in "${FORBID[@]}"; do
         [[ -e "$f" ]] || note "forbid: $f does not exist now; a mount holding it is still refused"
@@ -551,7 +616,7 @@ function apply_forbids() {
 # FSL, ANTs, config, install), by resolved host source; user mounts were checked by
 # apply_forbids. Runs before setup_trash_volumes, the first host write.
 function check_forbidden_sources() {
-    (( ${#FORBID[@]} )) || return 0
+    ((${#FORBID[@]})) || return 0
     local i src
     for i in "${!M_SRC[@]}"; do
         [[ "${M_KIND[$i]}" == user ]] && continue
@@ -601,8 +666,8 @@ function validate() {
     # (rw), so the -r would be dropped and the dir left writable.
     for ro in "${RO_DIRS[@]}"; do
         for rw in "${RW_DIRS[@]}"; do
-            [[ "$ro" == "$rw" ]] \
-                && die "$ro is requested both read-write (-w/-d, or the default workdir) and read-only (-r); to protect data inside a project, -r a subdirectory of -w"
+            [[ "$ro" == "$rw" ]] &&
+                die "$ro is requested both read-write (-w/-d, or the default workdir) and read-only (-r); to protect data inside a project, -r a subdirectory of -w"
             if [[ "$ro" == "$rw"/* || "$rw" == "$ro"/* ]]; then
                 note "nested mounts rw=$rw ro=$ro — the deeper mount wins"
             fi
@@ -629,14 +694,15 @@ function determine_image() {
         # The image is labelled with the hash of the Dockerfile it was built
         # from; a mismatch means the Dockerfile changed since the last build.
         local want have
-        want="$(sha256sum < "$DEFAULT_DOCKERFILE")"; want="${want%% *}"
+        want="$(sha256sum <"$DEFAULT_DOCKERFILE")"
+        want="${want%% *}"
         if $FORCE_BUILD || ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
             # --pull --no-cache: a rebuild also refreshes the base and packages
             local -a build=(docker build --pull --no-cache --label "${IMAGE_LABEL}=${want}"
-                            -t "$IMAGE" -f "$DEFAULT_DOCKERFILE" "$SCRIPT_DIR")
+                -t "$IMAGE" -f "$DEFAULT_DOCKERFILE" "$SCRIPT_DIR")
             if $DRY_RUN; then
                 note "would build: $(printf '%q ' "${build[@]}")"
-                IMAGE_CURRENT=true   # what the real run would launch
+                IMAGE_CURRENT=true # what the real run would launch
                 return
             fi
             echo "Building ${IMAGE} from ${DEFAULT_DOCKERFILE}..."
@@ -674,11 +740,14 @@ function detect_tty() {
 # Register a bind mount once per destination (first registration wins).
 function add_mount() {
     local src="$1" dst="$2" mode="$3" kind="$4" i
-    dst="$(realpath -sm "$dst")"   # lexical only: never resolve the destination
+    dst="$(realpath -sm "$dst")" # lexical only: never resolve the destination
     for i in "${!M_DST[@]}"; do
         [[ "${M_DST[$i]}" == "$dst" ]] && return 0
     done
-    M_SRC+=("$src"); M_DST+=("$dst"); M_MODE+=("$mode"); M_KIND+=("$kind")
+    M_SRC+=("$src")
+    M_DST+=("$dst")
+    M_MODE+=("$mode")
+    M_KIND+=("$kind")
 }
 
 # Index of the deepest mount containing $1 (that mount decides what the
@@ -686,8 +755,9 @@ function add_mount() {
 function mount_for() {
     local p="$1" best="" bestlen=-1 i
     for i in "${!M_DST[@]}"; do
-        if path_within "$p" "${M_DST[$i]}" && (( ${#M_DST[$i]} > bestlen )); then
-            best="$i"; bestlen=${#M_DST[$i]}
+        if path_within "$p" "${M_DST[$i]}" && ((${#M_DST[$i]} > bestlen)); then
+            best="$i"
+            bestlen=${#M_DST[$i]}
         fi
     done
     printf '%s' "$best"
@@ -695,7 +765,7 @@ function mount_for() {
 
 # The user's -w/-d dirs and scratch: the data mounts that get a manifest and
 # their own trash volume.
-function is_rw_data() { [[ "${M_MODE[$1]}" == rw && ( "${M_KIND[$1]}" == user || "${M_KIND[$1]}" == scratch ) ]]; }
+function is_rw_data() { [[ "${M_MODE[$1]}" == rw && ("${M_KIND[$1]}" == user || "${M_KIND[$1]}" == scratch) ]]; }
 
 # True when the deepest mount at $1 is a user -r dir.
 function in_user_ro() {
@@ -775,8 +845,8 @@ function dev_of() {
 function same_dev_parent() {
     local k
     k="$(mount_for "$(dirname "${M_DST[$1]}")")"
-    [[ -n "$k" && "${M_KIND[$k]}" != tmpfs && "$(dev_of "${M_SRC[$k]}")" == "$(dev_of "${M_SRC[$1]}")" ]] \
-        && printf '%s' "$k"
+    [[ -n "$k" && "${M_KIND[$k]}" != tmpfs && "$(dev_of "${M_SRC[$k]}")" == "$(dev_of "${M_SRC[$1]}")" ]] &&
+        printf '%s' "$k"
     return 0
 }
 
@@ -797,36 +867,39 @@ function setup_trash_volumes() {
         is_rw_data "$i" || continue
         dst="${M_DST[$i]}"
         j="$(same_dev_parent "$i")"
-        [[ -n "$j" ]] || continue                 # already its own trash volume
+        [[ -n "$j" ]] || continue # already its own trash volume
         # Walk up to the mount trash-cli will treat as the volume
         v="$j"
         while [[ "${M_KIND[$v]}" != home ]] && k="$(same_dev_parent "$v")" && [[ -n "$k" ]]; do
             v="$k"
         done
         case "${M_KIND[$v]}:${M_MODE[$v]}" in
-            home:*)
-                if [[ "$v" == "$j" && "$(dirname "$dst")" != "$HOME" ]]; then
-                    add_mount tmpfs "$(dirname "$dst")" rw tmpfs
-                else
-                    warn "$dst shares a filesystem with the home store: trash-put there copies into the store's trash"
-                fi ;;
-            *:rw)
-                TRASH_VOLS+=("${M_DST[$v]}") ;;   # writable volume: trash works (a copy)
-            *:ro)
-                # A nested rw dir needs somewhere recoverable to trash to, so a
-                # trash dir is created on the host *inside the read-only mount's
-                # source*. Surface that once per ro mount: -r is not left wholly
-                # untouched on the host in this case.
-                if [[ -z "${ro_noted[${M_SRC[$v]}]+set}" ]]; then
-                    note "recoverable deletes in $dst need a trash dir in the read-only mount ${M_DST[$v]}; claude-cage creates it on the host: ${M_SRC[$v]}/.Trash-${uid}"
-                    ro_noted[${M_SRC[$v]}]=1
-                fi
-                if ! $DRY_RUN && ! { mkdir -p "${M_SRC[$v]}/.Trash-${uid}" && chmod 700 "${M_SRC[$v]}/.Trash-${uid}"; } 2>/dev/null; then
-                    warn "trash-put will fail in $dst: cannot create ${M_SRC[$v]}/.Trash-${uid} on the host"
-                    continue
-                fi
-                add_mount "${M_SRC[$v]}/.Trash-${uid}" "${M_DST[$v]}/.Trash-${uid}" rw trash
-                TRASH_VOLS+=("${M_DST[$v]}") ;;
+        home:*)
+            if [[ "$v" == "$j" && "$(dirname "$dst")" != "$HOME" ]]; then
+                add_mount tmpfs "$(dirname "$dst")" rw tmpfs
+            else
+                warn "$dst shares a filesystem with the home store: trash-put there copies into the store's trash"
+            fi
+            ;;
+        *:rw)
+            TRASH_VOLS+=("${M_DST[$v]}")
+            ;; # writable volume: trash works (a copy)
+        *:ro)
+            # A nested rw dir needs somewhere recoverable to trash to, so a
+            # trash dir is created on the host *inside the read-only mount's
+            # source*. Surface that once per ro mount: -r is not left wholly
+            # untouched on the host in this case.
+            if [[ -z "${ro_noted[${M_SRC[$v]}]+set}" ]]; then
+                note "recoverable deletes in $dst need a trash dir in the read-only mount ${M_DST[$v]}; claude-cage creates it on the host: ${M_SRC[$v]}/.Trash-${uid}"
+                ro_noted[${M_SRC[$v]}]=1
+            fi
+            if ! $DRY_RUN && ! { mkdir -p "${M_SRC[$v]}/.Trash-${uid}" && chmod 700 "${M_SRC[$v]}/.Trash-${uid}"; } 2>/dev/null; then
+                warn "trash-put will fail in $dst: cannot create ${M_SRC[$v]}/.Trash-${uid} on the host"
+                continue
+            fi
+            add_mount "${M_SRC[$v]}/.Trash-${uid}" "${M_DST[$v]}/.Trash-${uid}" rw trash
+            TRASH_VOLS+=("${M_DST[$v]}")
+            ;;
         esac
     done
 }
@@ -846,7 +919,7 @@ function build_home_skeleton() {
         if [[ -f "${M_SRC[$i]}" ]]; then
             files+=("${HOME_STORE}/${rel}")
         else
-            dirs+=("${HOME_STORE}/${rel}")     # dir, or a dir created below (scratch)
+            dirs+=("${HOME_STORE}/${rel}") # dir, or a dir created below (scratch)
         fi
     done
 
@@ -857,13 +930,13 @@ function build_home_skeleton() {
     mkdir -p "$STORE" "$HOME_STORE" "${STORE}/sessions" "$SCRATCH_DIR"
     chmod 700 "$STORE"
     [[ ${#dirs[@]} -eq 0 ]] || mkdir -p -- "${dirs[@]}"
-    for f in "${files[@]}"; do [[ -e "$f" ]] || : > "$f"; done
+    for f in "${files[@]}"; do [[ -e "$f" ]] || : >"$f"; done
 
     if [[ -f "${STORE}/.origin" ]]; then
-        [[ "$(cat "${STORE}/.origin")" == "$WORKDIR" ]] \
-            || warn "project store ${PROJECT} was created for $(cat "${STORE}/.origin"), now used for ${WORKDIR}"
+        [[ "$(cat "${STORE}/.origin")" == "$WORKDIR" ]] ||
+            warn "project store ${PROJECT} was created for $(cat "${STORE}/.origin"), now used for ${WORKDIR}"
     else
-        printf '%s\n' "$WORKDIR" > "${STORE}/.origin"
+        printf '%s\n' "$WORKDIR" >"${STORE}/.origin"
     fi
 
     # User-level git config in the store: identity from the host, and keep
@@ -879,9 +952,9 @@ function build_home_skeleton() {
             [[ -n "$name" ]] && printf '\tname = %s\n' "$name"
             [[ -n "$email" ]] && printf '\temail = %s\n' "$email"
         fi
-    } > "${HOME_STORE}/.config/git/config"
+    } >"${HOME_STORE}/.config/git/config"
     printf '%s\n' "# written by claude-cage: per-mount trash dirs" ".Trash-*/" \
-        > "${HOME_STORE}/.config/git/ignore"
+        >"${HOME_STORE}/.config/git/ignore"
 }
 
 # Warn about absolute paths that hooks, the status line or CLAUDE.md imports
@@ -895,8 +968,8 @@ function preflight_config_paths() {
         # shellcheck disable=SC2016  # $HOME in the grep regex is a literal alternative, matched not expanded
         while IFS= read -r p; do
             paths+=("$p")
-        done < <(jq -r '[(.hooks // {})[][]?.hooks[]?.command?, .statusLine.command?] | .[] | select(. != null)' "$f" 2>/dev/null \
-                 | grep -oE '(~|\$HOME|\$\{HOME\})?/[^[:space:]"'"'"';|&<>()]+' || true)
+        done < <(jq -r '[(.hooks // {})[][]?.hooks[]?.command?, .statusLine.command?] | .[] | select(. != null)' "$f" 2>/dev/null |
+            grep -oE '(~|\$HOME|\$\{HOME\})?/[^[:space:]"'"'"';|&<>()]+' || true)
     done
     if [[ -f "${CONFIG_DIR}/CLAUDE.md" ]]; then
         # shellcheck disable=SC2016  # $HOME in the sed regex is a literal alternative, matched not expanded
@@ -905,10 +978,12 @@ function preflight_config_paths() {
         done < <(sed -nE 's/^@((~|\$HOME)?\/[^[:space:]]+).*/\1/p' "${CONFIG_DIR}/CLAUDE.md")
     fi
     for p in "${paths[@]}"; do
-        p="${p/#\~/$HOME}"; p="${p/#\$\{HOME\}/$HOME}"; p="${p/#\$HOME/$HOME}"
+        p="${p/#\~/$HOME}"
+        p="${p/#\$\{HOME\}/$HOME}"
+        p="${p/#\$HOME/$HOME}"
         [[ "$p" == /* && -e "$p" ]] || continue
         p="$(readlink -m "$p")"
-        [[ "$p" =~ ^/(dev|proc|sys|etc|usr|bin|sbin|lib|lib64|tmp)(/|$) ]] && continue   # provided by the image
+        [[ "$p" =~ ^/(dev|proc|sys|etc|usr|bin|sbin|lib|lib64|tmp)(/|$) ]] && continue # provided by the image
         i="$(mount_for "$p")"
         if [[ -z "$i" || "${M_KIND[$i]}" == home ]]; then
             missing+=("$p")
@@ -964,7 +1039,7 @@ function build_env() {
         local envs_dirs="${HOME}/.conda/envs"
         [[ -d "${WORKDIR}/.conda/envs" ]] && envs_dirs+=":${WORKDIR}/.conda/envs"
         ENV_ARGS+=(-e "CONDA_ENVS_DIRS=${envs_dirs}:${CONDA_BASE}/envs")
-        ENV_ARGS+=(-e "CONDA_PKGS_DIRS=${HOME}/.conda/pkgs,${CONDA_BASE}/pkgs")   # comma-separated, unlike CONDA_ENVS_DIRS
+        ENV_ARGS+=(-e "CONDA_PKGS_DIRS=${HOME}/.conda/pkgs,${CONDA_BASE}/pkgs") # comma-separated, unlike CONDA_ENVS_DIRS
         # mamba (miniforge) resolves envs from MAMBA_ROOT_PREFIX, not condarc
         ENV_ARGS+=(-e "CONDA_EXE=${CONDA_BASE}/bin/conda")
         ENV_ARGS+=(-e "MAMBA_ROOT_PREFIX=${CONDA_BASE}")
@@ -986,7 +1061,8 @@ function build_env() {
     for p in "${abs[@]}"; do
         [[ "$seen" == *":${p}:"* ]] && continue
         in_user_ro "$p" || continue
-        container_path+=":${p}"; seen+="${p}:"
+        container_path+=":${p}"
+        seen+="${p}:"
     done
 
     ENV_ARGS+=(-e "PATH=${container_path}")
@@ -1004,10 +1080,10 @@ function cage_context() {
     echo "Only these host paths are mounted (everything else on the host is unavailable):"
     for i in "${!M_DST[@]}"; do
         case "${M_KIND[$i]}" in
-            user)    printf '  %s  %s%s\n' "${M_MODE[$i]}" "${M_DST[$i]}" \
-                         "$([[ "${M_DST[$i]}" == "$WORKDIR" ]] && echo '  (working directory)')" ;;
-            scratch) printf '  rw  %s  (persistent scratch for this project, shared with the host; use exactly this path)\n' "${M_DST[$i]}" ;;
-            tmpfs)   printf '  tmp %s  (throwaway: lost when the container exits, max %s)\n' "${M_DST[$i]}" "$TMPFS_SIZE" ;;
+        user) printf '  %s  %s%s\n' "${M_MODE[$i]}" "${M_DST[$i]}" \
+            "$([[ "${M_DST[$i]}" == "$WORKDIR" ]] && echo '  (working directory)')" ;;
+        scratch) printf '  rw  %s  (persistent scratch for this project, shared with the host; use exactly this path)\n' "${M_DST[$i]}" ;;
+        tmpfs) printf '  tmp %s  (throwaway: lost when the container exits, max %s)\n' "${M_DST[$i]}" "$TMPFS_SIZE" ;;
         esac
     done
     printf '  rw  %s  (Claude config)\n' "$CONFIG_DIR"
@@ -1077,17 +1153,24 @@ function build_claude_args() {
     local settings="$CAGE_SETTINGS"
     local -a rest=()
     local i=0 user=""
-    while (( i < ${#CLAUDE_ARGS[@]} )); do
+    while ((i < ${#CLAUDE_ARGS[@]})); do
         case "${CLAUDE_ARGS[$i]}" in
-            --settings)    user="${CLAUDE_ARGS[$((i + 1))]:-}"; i=$((i + 2)); continue ;;
-            --settings=*)  user="${CLAUDE_ARGS[$i]#--settings=}" ;;
-            *)             rest+=("${CLAUDE_ARGS[$i]}") ;;
+        --settings)
+            user="${CLAUDE_ARGS[$((i + 1))]:-}"
+            i=$((i + 2))
+            continue
+            ;;
+        --settings=*) user="${CLAUDE_ARGS[$i]#--settings=}" ;;
+        *) rest+=("${CLAUDE_ARGS[$i]}") ;;
         esac
         i=$((i + 1))
     done
     if [[ -n "$user" ]]; then
         command -v jq >/dev/null 2>&1 || die "--settings given but jq is missing on the host, cannot merge it with the cage settings"
-        [[ "$user" == "{"* ]] || { [[ -f "$user" ]] || die "--settings file not found: $user"; user="$(cat "$user")"; }
+        [[ "$user" == "{"* ]] || {
+            [[ -f "$user" ]] || die "--settings file not found: $user"
+            user="$(cat "$user")"
+        }
         settings="$(merge_settings "$CAGE_SETTINGS" "$user")" || die "--settings is not valid JSON"
         CLAUDE_ARGS=("${rest[@]}")
     fi
@@ -1130,13 +1213,13 @@ function manifest_pass() {
         for o in "${M_DST[@]}"; do
             [[ "$o" == "$b"/* ]] && prune+=(-o -path "$(glob_escape "$o")")
         done
-        { find "$b" -mindepth 1 \( "${prune[@]}" \) -prune -o -printf "${fmt}\n" 2>/dev/null \
-            | LC_ALL=C sort -t $'\t' -k1,1 > "${SESSION_DIR}/${n}.${phase}"; } &
+        { find "$b" -mindepth 1 \( "${prune[@]}" \) -prune -o -printf "${fmt}\n" 2>/dev/null |
+            LC_ALL=C sort -t $'\t' -k1,1 >"${SESSION_DIR}/${n}.${phase}"; } &
         pids+=($!)
-        [[ "$phase" == start ]] && printf '%s\t%s\n' "$n" "$b" >> "${SESSION_DIR}/binds"
+        [[ "$phase" == start ]] && printf '%s\t%s\n' "$n" "$b" >>"${SESSION_DIR}/binds"
     done < <(manifest_binds)
     for o in "${pids[@]}"; do wait "$o" || true; done
-    if (( SECONDS - t0 > MANIFEST_SLOW_SECS )); then
+    if ((SECONDS - t0 > MANIFEST_SLOW_SECS)); then
         warn "manifest of read-write mounts took $((SECONDS - t0))s ($(cat "${SESSION_DIR}"/*."${phase}" | wc -l) entries); narrow -w/-d, use -r for data subdirs, or pass --no-manifest"
     fi
 }
@@ -1149,7 +1232,7 @@ function manifest_start() {
             "$PROJECT" "$CONTAINER_NAME" "$MANIFEST_MODE" "$(date -Is)"
         local i
         for i in "${!M_DST[@]}"; do printf 'mount\t%s\t%s\t%s\n' "${M_MODE[$i]}" "${M_KIND[$i]}" "${M_DST[$i]}"; done
-    } > "${SESSION_DIR}/meta"
+    } >"${SESSION_DIR}/meta"
     note "taking start manifest of read-write mounts..."
     manifest_pass start
 }
@@ -1163,12 +1246,12 @@ function trash_listing_start() {
     local n b vols=""
     while IFS=$'\t' read -r n b; do
         vols+="${vols:+:}${b}:$(stat -c %m "$b" 2>/dev/null || echo "$b")"
-    done < "${SESSION_DIR}/binds"
+    done <"${SESSION_DIR}/binds"
     for b in "${TRASH_VOLS[@]}"; do vols+=":${b}"; done
-    TRASH_VOLUMES="$vols" trash-list > "${SESSION_DIR}/work.trash.host" 2>/dev/null &
+    TRASH_VOLUMES="$vols" trash-list >"${SESSION_DIR}/work.trash.host" 2>/dev/null &
     TRASH_PIDS+=($!)
     XDG_DATA_HOME="${HOME_STORE}/.local/share" TRASH_VOLUMES="$HOME_STORE" trash-list \
-        > "${SESSION_DIR}/work.trash.store" 2>/dev/null &
+        >"${SESSION_DIR}/work.trash.store" 2>/dev/null &
     TRASH_PIDS+=($!)
 }
 
@@ -1180,45 +1263,50 @@ function manifest_report() {
     printf -v start_str '%(%Y-%m-%d %H:%M:%S)T' "$SESSION_START_EPOCH"
 
     # Trash entries dated within this session
-    : > "${tmp}.trash"
+    : >"${tmp}.trash"
     if [[ ${#TRASH_PIDS[@]} -gt 0 ]]; then
         for n in "${TRASH_PIDS[@]}"; do wait "$n" || true; done
-        cat "${tmp}.trash.host" "${tmp}.trash.store" 2>/dev/null \
-            | awk -v s="$start_str" 'substr($0, 1, 19) >= s { print substr($0, 21) }' \
-            | LC_ALL=C sort -u > "${tmp}.trash" && trash_ok=true
+        cat "${tmp}.trash.host" "${tmp}.trash.store" 2>/dev/null |
+            awk -v s="$start_str" 'substr($0, 1, 19) >= s { print substr($0, 21) }' |
+            LC_ALL=C sort -u >"${tmp}.trash" && trash_ok=true
     fi
 
-    : > "${tmp}.del"; : > "${tmp}.add"; : > "${tmp}.chg"; : > "${tmp}.repl"; : > "${tmp}.present"
+    : >"${tmp}.del"
+    : >"${tmp}.add"
+    : >"${tmp}.chg"
+    : >"${tmp}.repl"
+    : >"${tmp}.present"
     while IFS=$'\t' read -r n b; do
-        s="${SESSION_DIR}/${n}.start"; e="${SESSION_DIR}/${n}.exit"
+        s="${SESSION_DIR}/${n}.start"
+        e="${SESSION_DIR}/${n}.exit"
         [[ -f "$s" && -f "$e" ]] || continue
         dev="$(dev_of "$b")"
         for side in 1:del 2:add; do
-            LC_ALL=C join -t $'\t' -v"${side%%:*}" "$s" "$e" \
-                | awk -F'\t' -v b="$b" -v d="$dev" '{print d":"$3"\t"$2"\t"b"/"$1}' >> "${tmp}.${side#*:}"
+            LC_ALL=C join -t $'\t' -v"${side%%:*}" "$s" "$e" |
+                awk -F'\t' -v b="$b" -v d="$dev" '{print d":"$3"\t"$2"\t"b"/"$1}' >>"${tmp}.${side#*:}"
         done
         # same path present at both ends: new inode = REPLACED; size/mtime = MODIFIED (full)
         LC_ALL=C join -t $'\t' "$s" "$e" | awk -F'\t' -v b="$b" -v d="$dev" -v repl="${tmp}.repl" \
-                -v full="$([[ "$MANIFEST_MODE" == full ]] && echo 1)" '
+            -v full="$([[ "$MANIFEST_MODE" == full ]] && echo 1)" '
             { h = (full ? 5 : 3)
               if ($2 != "f" && $2 != "l") next
               if ($3 != $(h + 2)) {
                   print "REPLACED\t" b "/" $1
                   print d ":" $(h + 2) "\t" $(h + 1) "\t" b "/" $1 > repl }   # new inode, for moves onto it
-              else if (full && ($4 != $(h + 3) || $5 != $(h + 4))) print "MODIFIED\t" b "/" $1 }' >> "${tmp}.chg"
+              else if (full && ($4 != $(h + 3) || $5 != $(h + 4))) print "MODIFIED\t" b "/" $1 }' >>"${tmp}.chg"
         # trashed during the session and present again at exit: old version is in trash
         awk -F'\t' -v b="$b" 'FILENAME == ARGV[1] { t[$0]; next } (b "/" $1) in t { print b "/" $1 }' \
-            "${tmp}.trash" "$e" >> "${tmp}.present"
-    done < "${SESSION_DIR}/binds"
+            "${tmp}.trash" "$e" >>"${tmp}.present"
+    done <"${SESSION_DIR}/binds"
 
     # A deleted path whose inode reappears elsewhere is a move only if the new
     # path's mtime predates the session (rename keeps mtime). Inodes are reused
     # at once, so a fresh mtime means delete + create; err towards "deleted".
-    LC_ALL=C join -t $'\t' <(cut -f1 "${tmp}.del" | LC_ALL=C sort -u) <(cat "${tmp}.add" "${tmp}.repl" | LC_ALL=C sort -t $'\t' -k1,1) \
-        | cut -f1,3 > "${tmp}.cand"
-    cut -f2 "${tmp}.cand" | xargs -r -d '\n' stat -c $'%Y\t%n' -- > "${tmp}.mtime" 2>/dev/null || true
+    LC_ALL=C join -t $'\t' <(cut -f1 "${tmp}.del" | LC_ALL=C sort -u) <(cat "${tmp}.add" "${tmp}.repl" | LC_ALL=C sort -t $'\t' -k1,1) |
+        cut -f1,3 >"${tmp}.cand"
+    cut -f2 "${tmp}.cand" | xargs -r -d '\n' stat -c $'%Y\t%n' -- >"${tmp}.mtime" 2>/dev/null || true
     awk -F'\t' -v s="$SESSION_START_EPOCH" 'FILENAME == ARGV[1] { mt[$2] = $1; next }
-        { if ((($2 in mt) ? mt[$2] : 9999999999) >= s) print $1 }' "${tmp}.mtime" "${tmp}.cand" > "${tmp}.notmoved"
+        { if ((($2 in mt) ? mt[$2] : 9999999999) >= s) print $1 }' "${tmp}.mtime" "${tmp}.cand" >"${tmp}.notmoved"
 
     awk -F'\t' -v trash_ok="$trash_ok" '
         FILENAME ~ /\.trash$/    { trashed[$0] = 1; next }
@@ -1238,10 +1326,10 @@ function manifest_report() {
             else print (trash_ok == "true" ? "DELETED_OUTSIDE_TRASH\t" : "DELETED\t") $3
             next }
         END { for (k in added) if (!(k in moved)) print "ADDED\t" added[k] }
-    ' "${tmp}.trash" "${tmp}.notmoved" "${tmp}.present" "${tmp}.chg" "${tmp}.repl" "${tmp}.add" "${tmp}.del" \
-        | LC_ALL=C sort -u -t $'\t' -k1,1 -k2,2 > "${SESSION_DIR}/report.txt"
+    ' "${tmp}.trash" "${tmp}.notmoved" "${tmp}.present" "${tmp}.chg" "${tmp}.repl" "${tmp}.add" "${tmp}.del" |
+        LC_ALL=C sort -u -t $'\t' -k1,1 -k2,2 >"${SESSION_DIR}/report.txt"
 
-    printf 'end\t%s\n' "$(date -Is)" >> "${SESSION_DIR}/meta"
+    printf 'end\t%s\n' "$(date -Is)" >>"${SESSION_DIR}/meta"
 
     local summary
     summary="$(cut -f1 "${SESSION_DIR}/report.txt" | sort | uniq -c | awk '{printf "%s%s=%s", (NR>1?", ":""), $2, $1}')"
@@ -1338,7 +1426,8 @@ function run() {
     )
 
     if $DRY_RUN; then
-        printf '%q ' "${CMD[@]}"; echo
+        printf '%q ' "${CMD[@]}"
+        echo
         exit 0
     fi
 
